@@ -1,0 +1,45 @@
+[package]
+name = "plover-tests"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+path = "lib.rs"
+test = false
+doctest = false
+
+[dependencies]
+plover-api = { path = "../api" }
+plover-backend = { path = "../backend" }
+plover-frontend = { path = "../frontend" }
+plover-console = { path = "../console" }
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+[[test]]
+name = "search"
+path = "search.rs"
+
+[[test]]
+name = "engine"
+path = "engine.rs"
+
+[[test]]
+name = "dictionary"
+path = "dictionary.rs"
+
+[[test]]
+name = "settings"
+path = "settings.rs"
+
+[[test]]
+name = "extensions"
+path = "extensions.rs"
+
+[[test]]
+name = "console"
+path = "console.rs"
+
+[[test]]
+name = "machines"
+path = "machines.rs"

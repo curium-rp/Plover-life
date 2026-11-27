@@ -1,0 +1,105 @@
+/* Paper tape window (tape.html): steno columns on the left, raw output on the right. */
+
+.tape-window {
+  /* Keys only: the room before # and after Z. The window is fitted to the keys
+     plus this, so it stays the same whatever the font or text size. */
+  --tape-edge: 0.9rem;
+  display: grid;
+  grid-template-rows: auto auto 1fr;
+  height: 100vh;
+  margin: 0;
+  overflow: hidden;
+  background: var(--bg);
+}
+
+/* No window frame: this bar is it. Drag by its empty part (data-tauri-drag-region). */
+.tape-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 0.125rem 0.25rem;
+  background: var(--surface);
+  user-select: none;
+  -webkit-user-select: none;
+}
+.tape-top [aria-pressed="true"] { color: var(--accent-text); background: var(--accent-soft); }
+.tape-close:hover { color: #fff; background: var(--danger); }
+
+.tape-bar,
+.tape-line {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  column-gap: 0;
+  align-items: baseline;
+}
+
+.tape-bar {
+  grid-template-columns: max-content minmax(0, 1fr) auto;
+  align-items: center;
+  padding: 0.25rem 0.5rem 0.25rem 0;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.tape-cols {
+  margin: 0;
+  padding: 0 0.75rem; /*Padding on each side of the keys*/
+  font: 600 var(--tape-size, 1.08rem)/1.55 var(--tape-font, var(--mono));
+  white-space: pre;
+  border-right: 1px solid var(--border);
+}
+
+.tape-head { color: var(--text-3); }
+.tape-out-head { padding-left: 0.75rem; color: var(--text-3); font-size: 0.85rem; }
+.tape-tools { display: flex; gap: 0.125rem; }
+
+.tape-lines {
+  margin: 0;
+  padding: 0.25rem 0 0.5rem;
+  list-style: none;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+}
+
+.tape-line { align-items: stretch; }
+.tape-line .tape-cols { color: var(--text); }
+.tape-line:hover { background: var(--surface-2); }
+
+.tape-out {
+  padding-left: 0.75rem;
+  font: var(--tape-size, 1.08rem)/1.55 var(--tape-font, var(--mono));
+  white-space: pre;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--accent-text);
+}
+
+/* No dictionary entry: the raw steno went out as text. */
+.tape-line.is-untranslated .tape-out { color: var(--text-2); }
+.tape-line.is-off .tape-out,
+.tape-line.is-undo .tape-out { color: var(--text-3); }
+.tape-line.is-error .tape-out { color: var(--danger, #f87171); }
+/* Settings > Paper tape > Show output off: keys only; a line's title still has the output. */
+/* Keys only is as narrow as it goes, and centred: --tape-edge before # and
+   after Z. No scroll bar (the wheel still scrolls), so nothing else takes
+   room at the sides. Clear and the rest are on right-click. */
+.is-keys-only .tape-out,
+.is-keys-only .tape-out-head,
+.is-keys-only .tape-tools { display: none; }
+.is-keys-only .tape-cols { border-right: 0; padding: 0 var(--tape-edge); }
+.is-keys-only .tape-bar,
+.is-keys-only .tape-line { grid-template-columns: max-content; justify-content: center; }
+.is-keys-only .tape-bar { padding-left: 0; padding-right: 0; }
+.is-keys-only .tape-lines { scrollbar-gutter: auto; scrollbar-width: none; }
+
+.tape-line.is-undone .tape-cols,
+.tape-line.is-undone .tape-out { text-decoration: line-through; opacity: 0.5; }
+
+.tape-empty {
+  position: fixed;
+  inset: 5rem 0 auto;
+  margin: 0;
+  text-align: center;
+  color: var(--text-3);
+}
+.tape-lines:not(:empty) + .tape-empty { display: none; }

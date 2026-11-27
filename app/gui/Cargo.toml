@@ -1,0 +1,25 @@
+[package]
+name = "plover-life"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+# No tests here: this crate links the WebView, and building it would fail
+# while the app runs. The chain is tested through the control center and
+# the console, with no window (ALL_md/Testing.md).
+[lib]
+test = false
+doctest = false
+
+[[bin]]
+name = "plover-life"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+plover-frontend = { path = "../frontend" }
+plover-console = { path = "../console" }
+tauri = { version = "2.12.7", features = ["tray-icon"] }
+
+[build-dependencies]
+tauri-build = { version = "2.7.6", features = [] }

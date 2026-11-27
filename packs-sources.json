@@ -1,0 +1,41 @@
+{
+  "packs": {
+    "plover": {
+      "repo": "opensteno/plover",
+      "commit": "b3da5b037ecc9ea7abe9b8ef46a6bd2281180165",
+      "version": "2026.11-b3da5b0",
+      "files": [
+        "plover/assets/main.json",
+        "plover/assets/commands.json"
+      ]
+    },
+    "shared": {
+      "repo": "opensteno/plover",
+      "commit": "b3da5b037ecc9ea7abe9b8ef46a6bd2281180165",
+      "version": "2026.11-b3da5b0",
+      "files": [
+        "plover/assets/american_english_words.txt"
+      ]
+    },
+    "lapwing": {
+      "repo": "aerickt/plover-lapwing-aio",
+      "commit": "4ac5d53cf039a2b1f4c484456663c85e7df4e859",
+      "version": "2026.11-4ac5d53",
+      "files": [
+        "plover_lapwing/dictionaries/abby-left-hand-modifiers.py",
+        "plover_lapwing/dictionaries/emily-modifiers.py",
+        "plover_lapwing/dictionaries/emily-symbols.py",
+        "plover_lapwing/dictionaries/jeff-phrasing.py",
+        "plover_lapwing/dictionaries/lapwing-base.json",
+        "plover_lapwing/dictionaries/lapwing-commands.json",
+        "plover_lapwing/dictionaries/lapwing-lh-numbers.modal",
+        "plover_lapwing/dictionaries/lapwing-movement.modal",
+        "plover_lapwing/dictionaries/lapwing-numbers.json",
+        "plover_lapwing/dictionaries/lapwing-prefixed-proper-nouns.json",
+        "plover_lapwing/dictionaries/lapwing-proper-nouns.json",
+        "plover_lapwing/dictionaries/lapwing-semi-modal-movement.json",
+        "plover_lapwing/dictionaries/lapwing-uk-additions.json"
+      ]
+    }
+  }
+}
