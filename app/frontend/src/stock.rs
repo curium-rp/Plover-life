@@ -5,6 +5,7 @@
 //! Only files in the `stock_files` manifest are managed. A file that was
 //! there first, with other content, is the user's own and never touched.
 //! Nothing here is on the stroke path: the engine reads `dicts/` as always.
+// Default stock dictionary filtering is applied during unpack.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
