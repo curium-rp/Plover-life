@@ -1,0 +1,46 @@
+name: Feature Request
+description: Suggest an idea or improvement for Plover-life
+title: "[Feature]: "
+labels: ["feature"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Translation engine
+        - Search engine
+        - Dictionary editor
+        - Extensions (.py / .modal)
+        - Protocol (machine / serial / WebSocket)
+        - History / Tape
+        - OS API / Hooks (keyboard / output)
+        - Headless / Console
+        - Desktop UI
+        - Other / Not sure
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem or workflow does this solve?
+      description: Explain what you are trying to do and why it is difficult or missing right now.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the behavior, command, or UI change you would like to see.
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional Context
+      description: Optional — examples, mockups, or alternatives you have considered.
+    validations:
+      required: false

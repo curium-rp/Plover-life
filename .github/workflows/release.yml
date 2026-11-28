@@ -96,8 +96,33 @@ jobs:
           merge-multiple: true
 
       - name: Create Draft Release
-        uses: softprops/action-gh-release@v2
-        with:
-          draft: true
-          generate_release_notes: true
-          files: release-assets/**/*
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          EXE=$(find release-assets -type f -name '*.exe' | head -n1)
+          DMG=$(find release-assets -type f -name '*.dmg' | head -n1)
+          DEB=$(find release-assets -type f -name '*.deb' | head -n1)
+          APPIMAGE=$(find release-assets -type f -name '*.AppImage' | head -n1)
+
+          ASSETS=()
+          [ -n "$EXE" ] && ASSETS+=("${EXE}#Windows 64-bit Installer (.exe)")
+          [ -n "$DMG" ] && ASSETS+=("${DMG}#macOS Apple Silicon Installer (.dmg)")
+          [ -n "$DEB" ] && ASSETS+=("${DEB}#Linux Debian / Ubuntu (.deb)")
+          [ -n "$APPIMAGE" ] && ASSETS+=("${APPIMAGE}#Linux Universal Portable - All-in-One (.AppImage)")
+
+          if [ "${#ASSETS[@]}" -eq 0 ]; then
+            echo "error: no release assets found" >&2
+            exit 1
+          fi
+
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" "${ASSETS[@]}" --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" \
+              --draft \
+              --title "Plover-life ${GITHUB_REF_NAME}" \
+              --generate-notes \
+              "${ASSETS[@]}"
+          fi

@@ -1,0 +1,20 @@
+changelog:
+  exclude:
+    labels:
+      - duplicate
+      - invalid
+    authors:
+      - dependabot
+  categories:
+    - title: New Features
+      labels:
+        - feature
+    - title: Bug Fixes
+      labels:
+        - bug
+    - title: Upstream Dictionaries
+      labels:
+        - upstream
+    - title: Other Changes
+      labels:
+        - "*"
