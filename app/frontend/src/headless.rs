@@ -54,7 +54,7 @@ impl Headless {
         };
         let settings = DataLock::share(&userdata);
         let (store, input) = (Arc::new(Store::open(&userdata)), Arc::new(Input::new()));
-        crate::stock::on_start(&store.overlay(), dicts.as_deref());
+        crate::stock::on_start(&store, dicts.as_deref());
         let control = build(dicts, userdata.clone(), store, input, Arc::new(plover_api::output::send), &report, false);
         if let Err(error) = remote::serve(&control, &userdata) {
             report(Notice::Problem(format!("Remote control is off: {error}")));

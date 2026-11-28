@@ -90,7 +90,7 @@ def main() -> None:
     args = parser.parse_args()
 
     root = repo_root()
-    manifest_path = root / "packs-sources.json"
+    manifest_path = Path(__file__).resolve().parent / "packs-sources.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     packs = manifest.get("packs", {})
     if not packs:

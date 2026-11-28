@@ -50,6 +50,15 @@ export function mountStack(listPane, ctx) {
     try {
       const fresh = await dictionaries.list(asked);
       if (gone || !current() || asked !== theory || stackPending) return;
+      if (
+        data &&
+        JSON.stringify(fresh.items) === JSON.stringify(data.items) &&
+        JSON.stringify(fresh.available) === JSON.stringify(data.available) &&
+        fresh.custom === data.custom
+      ) {
+        data = fresh;
+        return;
+      }
       data = fresh;
       renderList();
     } catch (error) {

@@ -2,7 +2,6 @@ scripts/** linguist-vendored
 app/gui/gen/** linguist-generated=true
 app/gui/nsis/** linguist-vendored
 app/tests/data/** linguist-vendored
-packs-sources.json linguist-vendored
 
 *.png binary
 *.ico binary

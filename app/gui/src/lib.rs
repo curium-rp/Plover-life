@@ -123,7 +123,7 @@ pub fn run() {
     let _lock = DataLock::share(&userdata);
     let store = Arc::new(Store::open(&userdata));
     // The stock dictionaries, before any loads (git-history.md §7.3).
-    plover_frontend::stock::on_start(&store.overlay(), dicts.as_deref());
+    plover_frontend::stock::on_start(&store, dicts.as_deref());
     tauri::Builder::default()
         // Before any window exists: the screens read settings as they load.
         .manage(store)

@@ -12,8 +12,10 @@ use std::sync::Mutex;
 
 use plover_backend::overlay::{Overlay, StockFile, StockUpdate};
 use plover_backend::pack::{self, Stock};
+use plover_backend::Theory;
 
 use crate::json::{self, Object};
+use crate::store::Store;
 
 /// The `packs/` folder: `PLOVERRS_PACKS` if set, else the first `packs`
 /// folder holding a `.db` found going up from the app and from the working folder.
@@ -60,11 +62,53 @@ pub fn problems() -> Vec<String> {
     PROBLEMS.lock().unwrap().clone()
 }
 
-/// On start, before the dictionaries load: [`unpack`] with the app's folders.
-/// Needs the edit history open for saving.
-pub fn on_start(overlay: &Overlay, dicts: Option<&Path>) {
-    let (Some(packs), Some(dicts)) = (packs_folder(), dicts) else { return };
-    let problems = unpack(&packs, dicts, overlay);
+/// Whether a pack file is unpacked into `dicts/`.
+/// Theory packs (`plover`, `lapwing`) unpack only their default dictionary
+/// list; `shared` unpacks all of its files.
+fn included(pack_name: &str, file: &str) -> bool {
+    match Theory::from_id(pack_name) {
+        Some(theory) => theory.default_dictionaries().iter().any(|d| d.eq_ignore_ascii_case(file)),
+        None => true,
+    }
+}
+
+/// Removes unmodified stock files that are no longer in the pack's default
+/// list (unless already in the user's stack) and forgets their manifest rows.
+pub fn prune_excluded(store: &Store, dicts: &Path) {
+    let overlay = store.overlay();
+    if !overlay.can_write() {
+        return;
+    }
+    for m in overlay.stock_files() {
+        if m.state == "own" {
+            continue;
+        }
+        let pack_name = pack_of(&m.dict_id);
+        let Some(theory) = Theory::from_id(pack_name) else { continue };
+        let file = m.dict_id.strip_prefix(&format!("{pack_name}/")).unwrap_or(&m.dict_id);
+        if included(pack_name, file) {
+            continue;
+        }
+        if store.stack(theory).iter().any(|i| i.file.eq_ignore_ascii_case(file)) {
+            continue;
+        }
+        let target = dicts.join(&m.dict_id);
+        if !target.exists() {
+            let _ = overlay.forget_stock_file(&m.dict_id);
+        } else if std::fs::read(&target).ok().is_some_and(|disk| pack::hash(&disk) == m.hash) {
+            let _ = std::fs::remove_file(&target);
+            let _ = overlay.forget_stock_file(&m.dict_id);
+        }
+    }
+}
+
+/// On start, before the dictionaries load: prunes excluded leftovers and
+/// [`unpack`]s with the app's folders. Needs the edit history open for saving.
+pub fn on_start(store: &Store, dicts: Option<&Path>) {
+    let Some(dicts) = dicts else { return };
+    prune_excluded(store, dicts);
+    let Some(packs) = packs_folder() else { return };
+    let problems = unpack(&packs, dicts, &store.overlay());
     for p in &problems {
         eprintln!("Stock dictionaries: {p}");
     }
@@ -141,8 +185,8 @@ fn unpack_one(stock: &Stock, dicts: &Path, overlay: &Overlay) -> Result<(), Stri
     let updates = overlay.stock_updates();
     // An update already offered, turned down or rolled back for this version.
     let asked = |id: &str| updates.iter().any(|u| u.dict_id == id && u.to_ver == version && u.decision != "accepted");
-    let names = names(stock)?;
-    for file in &names {
+    let all_names = names(stock)?;
+    for file in all_names.iter().filter(|f| included(pack_name, f)) {
         let id = dict_id(folder, file);
         let target = dicts.join(&id);
         let known = manifest.get(&id);
@@ -185,7 +229,7 @@ fn unpack_one(stock: &Stock, dicts: &Path, overlay: &Overlay) -> Result<(), Stri
     // Files upstream removed: offered too, Accept deletes them.
     for m in manifest.values().filter(|m| pack_of(&m.dict_id) == pack_name && m.state != "own") {
         let file = m.dict_id.strip_prefix(&format!("{folder}/")).unwrap_or(&m.dict_id);
-        if names.iter().any(|n| n == file) || m.version == version || asked(&m.dict_id) {
+        if !included(pack_name, file) || all_names.iter().any(|n| n == file) || m.version == version || asked(&m.dict_id) {
             continue;
         }
         let disk = std::fs::read(dicts.join(&m.dict_id)).ok();
@@ -412,9 +456,10 @@ pub fn status(packs: Option<&Path>, dicts: Option<&Path>, overlay: &Overlay) -> 
         let folder = folder_of(&stock.pack.meta.theory);
         let files: Vec<String> = names(&stock)
             .unwrap_or_default()
-            .iter()
+            .into_iter()
+            .filter(|file| included(&stock.pack.meta.theory, file))
             .map(|file| {
-                let id = dict_id(folder, file);
+                let id = dict_id(folder, &file);
                 let disk = dicts.and_then(|d| std::fs::read(d.join(&id)).ok());
                 let m = manifest.get(&id);
                 let edited = m.is_some_and(|m| m.state != "own" && disk.as_deref().is_some_and(|d| pack::hash(d) != m.hash));

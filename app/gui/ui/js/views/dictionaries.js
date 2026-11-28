@@ -189,10 +189,15 @@ export function mount(root, params) {
     if (entries.selected() && entries.hasList() && !entries.hasUnsaved()) entries.stale();
     showUpdates();
   };
+  const onFocus = () => {
+    if (stack.data()) stack.refresh();
+  };
   window.addEventListener("steno-dictionaries-remote", onRemote);
+  window.addEventListener("focus", onFocus);
 
   return () => {
     window.removeEventListener("steno-dictionaries-remote", onRemote);
+    window.removeEventListener("focus", onFocus);
     entries.stop();
     stack.stop();
     gone = true;

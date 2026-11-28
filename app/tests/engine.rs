@@ -1144,9 +1144,10 @@ mod stock {
     use std::path::{Path, PathBuf};
 
     use plover_backend::json::Value;
-    use plover_backend::overlay::Overlay;
+    use plover_backend::overlay::{Overlay, StockFile};
     use plover_backend::pack::{self, FileChange, Meta, Patch, Row};
-    use plover_frontend::stock::{accept, diff, notices, reject, rollback, unpack};
+    use plover_frontend::stock::{accept, diff, notices, prune_excluded, reject, rollback, status as stock_status, unpack};
+    use plover_frontend::Store;
 
     struct Temp(PathBuf);
 
@@ -1257,6 +1258,74 @@ mod stock {
         // Accepted later from History: the hand-edited copy is kept.
         assert_eq!(accept(&packs, &dicts, &o, "lapwing").unwrap(), 1);
         assert!(o.snapshot("lapwing/emily-symbols.py").unwrap().1.ends_with(b"# mine\n"));
+    }
+
+    #[test]
+    fn only_default_theory_files_are_unpacked_and_excluded_leftovers_pruned() {
+        let dir = temp("filter");
+        let (packs, dicts, userdata) = (dir.0.join("packs"), dir.0.join("dicts"), dir.0.join("userdata"));
+        std::fs::create_dir_all(&userdata).unwrap();
+        let o = Overlay::in_memory();
+
+        let lapwing_files: BTreeMap<String, Vec<u8>> = [
+            ("lapwing-base.json".to_owned(), b"{\"KAT\": \"cat\"}\n".to_vec()),
+            ("emily-symbols.py".to_owned(), b"LONGEST_KEY = 1\n".to_vec()),
+            ("lapwing-lh-numbers.modal".to_owned(), b"{}".to_vec()),
+            ("lapwing-prefixed-proper-nouns.json".to_owned(), b"{}".to_vec()),
+            ("lapwing-semi-modal-movement.json".to_owned(), b"{}".to_vec()),
+        ]
+        .into();
+        let lapwing_meta = Meta { theory: "lapwing".into(), version: "1.0".into(), upstream: "test".into(), folder: "lapwing".into() };
+        pack::build(&packs.join("lapwing.db"), &lapwing_meta, &lapwing_files).unwrap();
+
+        let shared_files: BTreeMap<String, Vec<u8>> = [("american_english_words.txt".to_owned(), b"cat\n".to_vec())].into();
+        let shared_meta = Meta { theory: "shared".into(), version: "1.0".into(), upstream: "test".into(), folder: "".into() };
+        pack::build(&packs.join("shared.db"), &shared_meta, &shared_files).unwrap();
+
+        assert!(unpack(&packs, &dicts, &o).is_empty());
+        assert!(dicts.join("lapwing/lapwing-base.json").exists());
+        assert!(dicts.join("lapwing/emily-symbols.py").exists());
+        assert!(dicts.join("american_english_words.txt").exists());
+        assert!(o.stock_file("lapwing/lapwing-base.json").is_some());
+        assert!(o.stock_file("american_english_words.txt").is_some());
+
+        for excluded in ["lapwing/lapwing-lh-numbers.modal", "lapwing/lapwing-prefixed-proper-nouns.json", "lapwing/lapwing-semi-modal-movement.json"] {
+            assert!(!dicts.join(excluded).exists(), "{excluded} must not be unpacked");
+            assert!(o.stock_file(excluded).is_none(), "{excluded} must not be in stock_files");
+        }
+        let report = stock_status(Some(&packs), Some(&dicts), &o);
+        assert!(!report.contains("lapwing-lh-numbers.modal") && !report.contains("lapwing-prefixed-proper-nouns.json"), "{report}");
+
+        // Existing unmodified excluded stock files are pruned on startup/unpack, while hand-edited ones stay.
+        let store = Store::open(&userdata);
+        let unmodified = b"{}";
+        let modified = b"{\"custom\": \"yes\"}";
+        std::fs::write(dicts.join("lapwing/lapwing-lh-numbers.modal"), unmodified).unwrap();
+        std::fs::write(dicts.join("lapwing/lapwing-semi-modal-movement.json"), modified).unwrap();
+        store
+            .overlay()
+            .set_stock_file(&StockFile {
+                dict_id: "lapwing/lapwing-lh-numbers.modal".into(),
+                version: "1.0".into(),
+                hash: pack::hash(unmodified),
+                state: "current".into(),
+            })
+            .unwrap();
+        store
+            .overlay()
+            .set_stock_file(&StockFile {
+                dict_id: "lapwing/lapwing-semi-modal-movement.json".into(),
+                version: "1.0".into(),
+                hash: pack::hash(unmodified),
+                state: "current".into(),
+            })
+            .unwrap();
+
+        prune_excluded(&store, &dicts);
+        assert!(!dicts.join("lapwing/lapwing-lh-numbers.modal").exists(), "unmodified excluded stock file pruned");
+        assert!(store.overlay().stock_file("lapwing/lapwing-lh-numbers.modal").is_none());
+        assert!(dicts.join("lapwing/lapwing-semi-modal-movement.json").exists(), "hand-edited file preserved");
+        assert!(store.overlay().stock_file("lapwing/lapwing-semi-modal-movement.json").is_some());
     }
 }
 

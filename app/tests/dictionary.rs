@@ -1070,6 +1070,30 @@ mod library {
         b.library.duplicate(Theory::Plover, "mine.json").unwrap();
         assert!(b.dir.join("plover/mine-copy.json").exists());
     }
+
+    #[test]
+    fn extra_folder_files_auto_detect_unchecked_and_outside_ignored() {
+        let b = Bench::new("extras");
+        std::fs::write(b.dir.join("plover/extra.json"), r#"{"KAT": "extra"}"#).unwrap();
+        std::fs::write(b.dir.join("outside.json"), r#"{"KAT": "out"}"#).unwrap();
+
+        let listed = b.library.list(Theory::Plover).unwrap();
+        assert!(listed.contains(r#""file":"extra.json""#) && listed.contains(r#""enabled":false"#), "{listed}");
+        assert!(!listed.contains("outside.json"), "{listed}");
+        assert_eq!(b.stroke("KAT"), text(" cat"), "unchecked folder extra must not load yet");
+
+        // Removing the extra keeps it out of the stack on the next list, offered in `available` instead.
+        let default_stack = StackItem::list_to_json(&Theory::Plover.default_stack()).to_json();
+        b.library.set_stack(Theory::Plover, &default_stack, None).unwrap();
+        let after_remove = b.library.list(Theory::Plover).unwrap();
+        assert!(!after_remove.contains(r#""file":"extra.json""#), "{after_remove}");
+        assert!(after_remove.contains(r#""available":[""#) && after_remove.contains(r#""extra.json""#), "{after_remove}");
+
+        // Re-enabling it at the top of the stack makes it translate immediately.
+        let enabled = r#"[{"file":"extra.json","enabled":true},{"file":"user.json","enabled":true},{"file":"commands.json","enabled":true},{"file":"main.json","enabled":true}]"#;
+        b.library.set_stack(Theory::Plover, enabled, None).unwrap();
+        assert_eq!(b.stroke("KAT"), text(" extra"));
+    }
 }
 
 mod end_to_end {

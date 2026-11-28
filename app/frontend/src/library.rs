@@ -97,22 +97,60 @@ pub struct Library {
     translator: Arc<Translator>,
     /// Files the user picked or removed this session, so Undo can put them back.
     known: Mutex<HashSet<(Theory, String)>>,
+    /// Extra files removed from the stack this session, so folder scanning does not re-add them.
+    dismissed: Mutex<HashSet<(Theory, String)>>,
     listed: Mutex<Option<Listed>>,
 }
 
 impl Library {
     pub fn new(store: Arc<Store>, translator: Arc<Translator>) -> Library {
-        Library { store, translator, known: Mutex::new(HashSet::new()), listed: Mutex::new(None) }
+        Library { store, translator, known: Mutex::new(HashSet::new()), dismissed: Mutex::new(HashSet::new()), listed: Mutex::new(None) }
     }
 
     fn folder(&self, theory: Theory) -> Result<PathBuf, String> {
         self.translator.folder().map(|root| root.join(theory.id())).ok_or_else(|| "No dictionaries folder found.".to_owned())
     }
 
+    /// Scans direct child `.json` and `.modal` files in `folder` (`dicts/<theory>/`),
+    /// appending newly discovered non-default files as disabled (`enabled: false`).
+    fn sync_folder_extras(&self, theory: Theory, folder: &Path) -> Vec<StackItem> {
+        let _files = self.translator.lock_files();
+        let mut items = self.store.stack(theory);
+        let dismissed = self.dismissed.lock().unwrap();
+        let mut found = Vec::new();
+        if let Ok(read) = std::fs::read_dir(folder) {
+            for entry in read.flatten() {
+                if !entry.path().is_file() {
+                    continue;
+                }
+                let Ok(name) = entry.file_name().into_string() else { continue };
+                if !matches!(kind_of(&name), "json" | "modal") {
+                    continue;
+                }
+                if theory.default_dictionaries().iter().any(|d| d.eq_ignore_ascii_case(&name))
+                    || items.iter().any(|i| i.file.eq_ignore_ascii_case(&name))
+                    || dismissed.contains(&(theory, name.to_lowercase()))
+                {
+                    continue;
+                }
+                found.push(name);
+            }
+        }
+        drop(dismissed);
+        if !found.is_empty() {
+            found.sort();
+            for file in found {
+                items.push(StackItem { file, enabled: false });
+            }
+            let _ = self.store.set_stack(theory, &items);
+        }
+        items
+    }
+
     /// `{ theory, folder, custom, items: [{ file, name, kind, role, enabled, path, editable, own, count, error }], available: [file], defaults: [file], commands: [{ translation, label }] }`
     pub fn list(&self, theory: Theory) -> Result<String, String> {
         let folder = self.folder(theory)?;
-        let items = self.store.stack(theory);
+        let items = self.sync_folder_extras(theory, &folder);
         let loaded = self.translator.loaded(theory);
         let rows: Vec<String> = items
             .iter()
@@ -185,6 +223,17 @@ impl Library {
         }
         self.store.set_stack(theory, &after)?;
         self.known.lock().unwrap().extend(before.iter().chain(&after).map(|i| (theory, i.file.clone())));
+        {
+            let mut dismissed = self.dismissed.lock().unwrap();
+            for item in &before {
+                if !after.iter().any(|a| a.file.eq_ignore_ascii_case(&item.file)) {
+                    dismissed.insert((theory, item.file.to_lowercase()));
+                }
+            }
+            for item in &after {
+                dismissed.remove(&(theory, item.file.to_lowercase()));
+            }
+        }
         self.translator.sync_stack(theory, None, None);
         Ok(Altered { value, before, after })
     }
@@ -332,6 +381,7 @@ impl Library {
                 let _ = std::fs::rename(&to_path, &from_path);
                 return Err(e);
             }
+            self.dismissed.lock().unwrap().remove(&(theory, to.to_lowercase()));
             // The edits follow the file.
             if let Err(e) = self.store.overlay().rename_dict(&dict_id(theory, file), &dict_id(theory, &to)) {
                 let _ = std::fs::rename(&to_path, &from_path);
@@ -813,6 +863,7 @@ impl Library {
     pub fn stock_unpack(&self) -> Result<Vec<String>, String> {
         let _files = self.translator.lock_files();
         let (packs, dicts) = self.stock_folders()?;
+        crate::stock::prune_excluded(&self.store, &dicts);
         let problems = crate::stock::unpack(&packs, &dicts, &self.store.overlay());
         *self.listed.lock().unwrap() = None;
         let _ = self.translator.reload();
