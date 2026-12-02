@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Paper Tape · Plover-life</title>
+    <link rel="stylesheet" href="style.css" />
+    <link rel="stylesheet" href="tape.css" />
+  </head>
+  <body class="tape-window">
+    <div class="tape-top" data-tauri-drag-region>
+      <button type="button" class="icon-btn icon-btn--sm" data-action="pin" aria-pressed="false" aria-label="Keep tape on top" title="Keep tape on top"></button>
+      <button type="button" class="icon-btn icon-btn--sm tape-close" data-action="close" aria-label="Hide paper tape" title="Hide paper tape (it keeps its lines)"></button>
+    </div>
+    <header class="tape-bar">
+      <pre class="tape-cols tape-head" aria-hidden="true"></pre>
+      <span class="tape-out-head">Output</span>
+      <span class="tape-tools">
+        <button type="button" class="icon-btn icon-btn--sm" data-action="look" aria-haspopup="menu" aria-expanded="false" aria-label="Tape settings" title="Tape settings"></button>
+        <button type="button" class="icon-btn icon-btn--sm" data-action="clear" aria-label="Clear tape" title="Clear tape"></button>
+      </span>
+    </header>
+    <ol class="tape-lines" aria-label="Strokes" aria-live="off"></ol>
+    <p class="tape-empty">Strokes you write show here.</p>
+    <div id="toasts" class="toasts" aria-live="polite"></div>
+    <script type="module" src="js/tape/tape.js"></script>
+  </body>
+</html>

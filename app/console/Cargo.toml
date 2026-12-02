@@ -1,0 +1,9 @@
+[package]
+name = "plover-console"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+# A module of the one app (`plover-life console`), not a program of its own.
+[dependencies]
+plover-frontend = { path = "../frontend" }

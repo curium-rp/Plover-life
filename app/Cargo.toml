@@ -1,0 +1,13 @@
+[workspace]
+resolver = "3"
+members = ["backend", "frontend", "console", "gui", "api", "tests"]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2024"
+publish = false
+
+# Dictionaries load in well under a second optimised, several seconds without.
+# Optimise the engine in dev builds too (`cargo tauri dev`).
+[profile.dev.package.plover-backend]
+opt-level = 3

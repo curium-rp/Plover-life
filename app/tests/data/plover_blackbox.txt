@@ -1,0 +1,1157 @@
+# Plover's blackbox tests (test/test_blackbox.py, GPL-2.0-or-later),
+# converted by a script; strings are JSON. Tests for other steno systems
+# and custom macro plugins are left out.
+#   test <name> / def <outline> <translation> / opt <setting>
+#   step <strokes> <expected text> / raise <strokes> (Plover raises:
+#   the stroke must change nothing) / end
+test test_translator_state_handling
+def "TEFT" "test"
+def "R*S" "{*+}"
+step "TEFT/R*S" " test test"
+end
+test test_force_lowercase_title
+def "T-LT" "{MODE:title}"
+def "TEFT" "{>}test"
+step "T-LT/TEFT" " test"
+end
+test test_bug471
+def "R*S" "{*+}"
+step "12/R*S" " 1212"
+end
+test test_bug535
+def "P-P" "{^.^}"
+def "KR*UR" "{*($c)}"
+step "1/P-P/2/KR*UR" " $1.20"
+end
+test test_bug606
+def "KWEGS" "question"
+def "-S" "{^s}"
+def "TP-PL" "{.}"
+opt spaces_after
+step "KWEGS/-S/TP-PL" "questions. "
+end
+test test_bug535_spaces_after
+def "P-P" "{^.^}"
+def "KR*UR" "{*($c)}"
+opt spaces_after
+step "1/P-P/2/KR*UR" "$1.20 "
+end
+test test_undo_not_defined
+def "TEFT" "test"
+step "TEFT" " test"
+step "*" ""
+end
+test test_undo_overriden
+def "TEFT" "test"
+def "*" "not undo"
+step "TEFT" " test"
+step "*" " test not undo"
+end
+test test_undo_macro
+def "TEFT" "test"
+def "TPH-D" "=undo"
+step "TEFT" " test"
+step "TPH-D" ""
+end
+test test_undo_fingerspelling_1
+def "T*" "{>}{&t}"
+def "*E" "{>}{&e}"
+def "S*" "{>}{&s}"
+def "T*" "{>}{&t}"
+step "T*/*E/S*/T*" " test"
+step "*/*" " te"
+step "*/*" ""
+end
+test test_undo_fingerspelling_2
+def "T*" "{>}{&t}"
+def "*E" "{>}{&e}"
+def "S*" "{>}{&s}"
+def "T*" "{>}{&t}"
+opt spaces_after
+step "T*/*E/S*/T*" "test "
+step "*/*" "te "
+step "*/*" ""
+end
+test test_undo_replaced_1
+def "TEFT" "test"
+def "TEFT/TKPWOEFT" "{}"
+step "TEFT" " test"
+step "TKPWOEFT" ""
+step "*" " test"
+end
+test test_undo_replaced_2
+def "HROS" "loss"
+def "HRO*S" "lost"
+def "*P" "{*}"
+step "HROS" " loss"
+step "*P" " lost"
+step "*" ""
+end
+test test_undo_replaced_3
+def "PER" "perfect"
+def "SWAEUGS" "situation"
+def "PER/SWAEUGS" "persuasion"
+def "SP*" "{*?}"
+step "PER" " perfect"
+step "SWAEUGS" " persuasion"
+step "SP*" " perfect situation"
+step "*" " persuasion"
+end
+test test_bug557
+def "EU" "I"
+def "HRAOEUBG" "like"
+def "T*" "{>}{&t}"
+def "A*" "{>}{&a}"
+def "KR*" "{>}{&c}"
+def "O*" "{>}{&o}"
+def "S*" "{>}{&s}"
+opt spaces_after
+step "EU/HRAOEUBG/T*/A*/KR*/O*/S*/*/*/*" "I like ta "
+end
+test test_bug557_resumed
+def "EU" "I"
+def "HRAOEUBG" "like"
+def "T*" "{>}{&t}"
+def "A*" "{>}{&a}"
+def "KR*" "{>}{&c}"
+def "O*" "{>}{&o}"
+def "S*" "{>}{&s}"
+opt spaces_after
+step "EU/HRAOEUBG/T*/A*/KR*/O*/S*/*/*/*/*/*/HRAOEUBG" "I like like "
+end
+test test_bug557_capitalized
+def "EU" "I"
+def "HRAOEUBG" "like"
+def "T*" "{-|}{&t}"
+def "A*" "{-|}{&a}"
+def "KR*" "{-|}{&c}"
+def "O*" "{-|}{&o}"
+def "S*" "{-|}{&s}"
+opt spaces_after
+step "EU/HRAOEUBG/T*/A*/KR*/O*/S*/*/*/*" "I like TA "
+end
+test test_capitalized_fingerspelling_spaces_after
+def "HRAOEUBG" "like"
+def "T*" "{&T}"
+def "A*" "{&A}"
+def "KR*" "{&C}"
+def "O*" "{&O}"
+def "S*" "{&S}"
+opt spaces_after
+step "HRAOEUBG/T*/A*/KR*/O*/S*" "like TACOS "
+end
+test test_special_characters
+def "R-R" "{^}\n{^}"
+def "TAB" "\t"
+step "R-R/TAB" "\n\t"
+end
+test test_automatic_suffix_keys_1
+def "RAEUS" "race"
+def "RAEUZ" "raise"
+def "-S" "{^s}"
+def "-Z" "{^s}"
+step "RAEUSZ" " races"
+end
+test test_bug719
+def "P*" "{&P}"
+opt spaces_after
+step "P*/P*/P*/P*/P*/P*" "PPPPPP "
+end
+test test_bug741
+def "KPA*TS" "{*<}"
+def "TPAO" "foo"
+def "KAUPB" "{con^}"
+step "TPAO/KPA*TS/KAUPB/TPAO" " FOO confoo"
+end
+test test_carry_capitalization_spacing1
+def "S-P" "{^ ^}"
+def "R-R" "{^~|\n^}"
+step "S-P/R-R" " \n"
+end
+test test_carry_capitalization_spacing2
+def "S-P" "{^ ^}"
+def "R-R" "{^~|\n^}"
+opt spaces_after
+step "S-P/R-R" " \n"
+end
+test test_orthography1
+def "TEFT" "test"
+def "-G" "{^ing}"
+step "TEFT/-G" " testing"
+end
+test test_orthography2
+def "SKEL" "cancel"
+def "-G" "{^ing}"
+step "SKEL/-G" " canceling"
+end
+test test_orthography3
+def "PREPB" "{(^}"
+def "SKEL" "cancel"
+def "-G" "{^ing}"
+step "PREPB/SKEL/-G" " (canceling"
+end
+test test_orthography4
+def "SKEL" "{&c}{&a}{&n}{&c}{&e}{&l}"
+def "-G" "{^ing}"
+step "SKEL/-G" " canceling"
+end
+test test_orthography5
+def "TPAOEUPL" "time"
+def "-G" "{^ing}"
+step "TPAOEUPL/-G" " timing"
+end
+test test_orthography6
+def "PRE" "{prefix-^}"
+def "SKEL" "cancel"
+def "-G" "{^ing}"
+step "PRE/SKEL/-G" " prefix-canceling"
+end
+test test_orthography7
+def "PRE" "{prefix^}"
+def "SKEL" "cancel"
+def "-G" "{^ing}"
+step "PRE/SKEL/-G" " prefixcanceling"
+end
+test test_orthography8
+def "PRE" "{&p}{&r}{&e}{&f}{&i}{&x}"
+def "TK-LS" "{^}"
+def "SKEL" "cancel"
+def "-G" "{^ing}"
+step "PRE/TK-LS/SKEL/-G" " prefixcanceling"
+end
+test test_orthography9
+def "PRE" "{prefix^}"
+def "SKEL" "{&c}{&a}{&n}{&c}{&e}{&l}"
+def "-G" "{^ing}"
+step "PRE/SKEL/-G" " prefixcanceling"
+end
+test test_orthography10
+def "PHO*D" "{MODE:CAMEL}"
+def "PRE" "{prefix^}"
+def "SKEL" "cancel"
+def "-G" "{^ing}"
+step "PHO*D/PRE/SKEL/-G" "prefixcanceling"
+end
+test test_orthography11
+def "PHO*D" "{MODE:SNAKE}"
+def "TEFT" "test"
+def "SKEL" "cancel"
+def "-G" "{^ing}"
+step "PHO*D/TEFT" "_test"
+step "SKEL/-G" "_test_canceling"
+end
+test test_orthography12
+def "PHO*D" "{MODE:CAMEL}"
+def "TEFT" "test"
+def "SKEL" "cancel"
+def "-G" "{^ing}"
+step "PHO*D/TEFT" "test"
+step "SKEL/-G" "testCanceling"
+end
+test test_orthography13
+def "PHO*D" "{MODE:SNAKE}"
+def "PRE" "{prefix^}"
+def "TEFT" "test"
+def "SKEL" "cancel"
+def "-G" "{^ing}"
+step "PHO*D/TEFT" "_test"
+step "PRE/SKEL/-G" "_test_prefixcanceling"
+end
+test test_orthography14
+def "PHO*D" "{MODE:CAMEL}"
+def "PRE" "{prefix^}"
+def "TEFT" "test"
+def "SKEL" "cancel"
+def "-G" "{^ing}"
+step "PHO*D/TEFT" "test"
+step "PRE/SKEL/-G" "testPrefixcanceling"
+end
+test test_orthography15
+def "PHO*D" "{MODE:CAPS}"
+def "SKEL" "cancel"
+def "-G" "{^ing}"
+step "PHO*D/SKEL/-G" " CANCELING"
+end
+test test_orthography16
+def "SKEL" "{&C}{&A}{&N}{&C}{&E}{&L}"
+def "-G" "{^ing}"
+step "SKEL/-G" " CANCELLing"
+end
+test test_orthography17
+def "SKEL" "CANCEL"
+def "-G" "{^ing}"
+step "SKEL/-G" " CANCELLing"
+end
+test test_orthography18
+def "TPAOEUPL" "TIME"
+def "-G" "{^ing}"
+step "TPAOEUPL/-G" " TIMing"
+end
+test test_orthography19
+def "TPAOEUPL" "{&T}{&I}{&M}{&E}"
+def "-G" "{^ing}"
+step "TPAOEUPL/-G" " TIMing"
+end
+test test_after_initial_being
+def "-B" "be"
+def "-B/-G" "being"
+opt spaces_after
+step "-B/-G" "being "
+end
+test test_after_period
+def "TEFT" "test"
+def "P-P" "{.}"
+opt spaces_after
+step "TEFT/P-P/TEFT" "test. Test "
+end
+test test_spaces_after1
+def "TEFT" "test"
+def "TEFTD" "tested"
+def "-G" "{^ing}"
+def "P-P" "{.}"
+opt spaces_after
+step "TEFT" "test "
+step "-G" "testing "
+step "P-P" "testing. "
+step "TEFTD" "testing. Tested "
+end
+test test_start_attached1
+def "TEFT" "test"
+opt start_attached
+step "TEFT" "test"
+end
+test test_start_attached2
+def "TEFT" "test"
+opt start_attached
+opt spaces_after
+step "TEFT" "test "
+end
+test test_space_placement_change1
+def "TEFT" "test"
+def "TEFTD" "tested"
+def "TEFTS" "tests"
+opt spaces_before
+step "TEFT/TEFTD" " test tested"
+opt spaces_after
+step "TEFTS/TEFT" " test tested tests test "
+end
+test test_space_placement_change2
+def "TEFT" "test"
+def "TEFTD" "tested"
+def "TEFTS" "tests"
+opt spaces_after
+step "TEFT/TEFTD" "test tested "
+opt spaces_before
+step "TEFTS/TEFT" "test tested tests test"
+end
+test test_undo_after_space_placement_change1
+def "TEFT" "test"
+def "TEFTD" "tested"
+opt spaces_before
+step "TEFT/TEFTD" " test tested"
+opt spaces_after
+step "*" " test "
+step "*" ""
+end
+test test_undo_after_space_placement_change2
+def "TEFT" "test"
+def "TEFTD" "tested"
+opt spaces_after
+step "TEFT/TEFTD" "test tested "
+opt spaces_before
+step "*" "test"
+step "*" ""
+end
+test test_undo_after_space_placement_change3
+def "KPA" "{}{-|}"
+def "TEFT" "test"
+def "TEFTD" "tested"
+opt spaces_before
+step "KPA/TEFT/TEFTD" " Test tested"
+opt spaces_after
+step "*" " Test "
+step "*" ""
+end
+test test_undo_after_space_placement_change4
+def "KPA" "{}{-|}"
+def "TEFT" "test"
+def "TEFTD" "tested"
+opt spaces_after
+step "KPA/TEFT/TEFTD" " Test tested "
+opt spaces_before
+step "*" " Test"
+step "*" ""
+end
+test test_undo_with_space_placement_changes
+def "TEFT" "test"
+step "TEFT/TEFT/TEFT" " test test test"
+opt spaces_after
+step "*" " test test "
+opt spaces_before
+step "*" " test"
+opt spaces_after
+step "*" ""
+end
+test test_carry_capitalization1
+def "KA*US" "{~|'^}cause"
+def "TEFT" "test"
+def "P-P" "{.}"
+step "P-P/KA*US/TEFT" ". 'Cause test"
+end
+test test_carry_capitalization2
+def "KR-GS" "{^~|\"}"
+step "KR-GS" "\""
+end
+test test_carry_capitalization3
+def "TP*U" "{<}"
+def "TK-LS" "{^}"
+def "TEFT" "test"
+def "S-FBGS" "{^suffix}"
+step "TP*U/TEFT/S-FBGS/TK-LS/S-FBGS" " TESTSUFFIXSUFFIX"
+end
+test test_carry_capitalization4
+def "TP*U" "{<}"
+def "TK-LS" "{^}"
+def "TEFT" "test"
+def "S-P" "{^ ^}"
+step "TP*U/TEFT/S-P/TEFT" " TEST test"
+end
+test test_carry_capitalization5
+def "TP*U" "{<}"
+def "TK-LS" "{^}"
+def "TEFT" "test"
+def "S-FBGS" "{^suffix}"
+def "S-P" "{^ ^}"
+step "TP*U/TEFT/S-FBGS/S-P/S-FBGS" " TESTSUFFIX suffix"
+end
+test test_capitalize1
+def "KPA" "{}{-|}"
+def "TEFT" "test"
+step "KPA/TEFT" " Test"
+end
+test test_capitalize2
+def "KPA" "{}{-|}"
+def "TEFT" "test"
+opt start_attached
+step "KPA/TEFT" " Test"
+end
+test test_capitalize3
+def "KPA" "{}{-|}"
+def "TEFT" "test"
+opt spaces_after
+step "KPA/TEFT" " Test "
+end
+test test_capitalize4
+def "KPA" "{}{-|}"
+def "TEFT" "test"
+opt start_attached
+opt spaces_after
+step "KPA/TEFT" " Test "
+end
+test test_retro_capitalize1
+def "KWEUP" "equip"
+def "RUP" "{*-|}"
+step "KWEUP/RUP" " Equip"
+end
+test test_retro_capitalize2
+def "KWEUP" "equip"
+def "RUP" "{*-|}"
+opt spaces_after
+step "KWEUP/RUP" "Equip "
+end
+test test_retro_capitalize3
+def "TEFT" "tèśtîñg"
+def "RUP" "{*-|}"
+step "TEFT/RUP" " Tèśtîñg"
+end
+test test_retro_capitalize4
+def "PRE" "{pre^}"
+def "TPEUBG" "fix"
+def "RUP" "{*-|}"
+step "PRE/TPEUBG/RUP" " Prefix"
+end
+test test_retro_capitalize5
+def "KWEUP" "equip"
+def "RUP" "{:retro_case:cap_first_word}"
+step "KWEUP/RUP" " Equip"
+end
+test test_retro_currency1
+def "TPHAPB" "notanumber"
+def "R-BG" "{*($c)}"
+step "TPHAPB/R-BG" " notanumber"
+end
+test test_retro_currency2
+def "TPHAPB" "notanumber"
+def "R-BG" "{*($c)}"
+opt spaces_after
+step "TPHAPB/R-BG" "notanumber "
+end
+test test_retro_currency3
+def "R-BG" "{*($c)}"
+step "0/R-BG" " $0"
+end
+test test_retro_currency4
+def "R-BG" "{*($c)}"
+opt spaces_after
+step "0/R-BG" "$0 "
+end
+test test_retro_currency5
+def "R-BG" "{:retro_currency:$c}"
+step "0/R-BG" " $0"
+end
+test test_retro_currency6
+def "R-BG" "{:retro_currency:$c}"
+def "THO*U" "{^},000"
+step "23/THO*U/R-BG" " $23,000"
+end
+test test_retro_currency7
+def "R-BG" "{:retro_currency:$c}"
+def "P-P" "{^}.{^}"
+def "THO*U" "{^},000"
+step "23/THO*U/P-P/15/R-BG" " $23,000.15"
+end
+test test_retro_currency8
+def "R-BG" "{:retro_currency:$c}"
+def "P-P" "{^}.{^}"
+def "TPR*UPBT" "{^},500,000"
+step "4/3/1/TPR*UPBT/P-P/69/R-BG" " $431,500,000.69"
+end
+test test_retro_upper1
+def "TEFT" "test"
+def "-G" "{^ing}"
+def "PRE" "{pre^}"
+def "R*U" "{*<}"
+step "TEFT/-G/R*U/PRE" " TESTING pre"
+end
+test test_retro_upper2
+def "TEFT" "test"
+def "-G" "{^ing}"
+def "PRE" "{pre^}"
+def "R*U" "{*<}"
+step "TEFT/R*U/-G/PRE" " TESTing pre"
+end
+test test_retro_upper3
+def "PRE" "{prefix^}"
+def "WORD" "word"
+def "R*U" "{*<}"
+step "PRE/WORD/R*U" " PREFIXWORD"
+end
+test test_retro_upper4
+def "S-G" "something"
+def "R*U" "{*<}"
+step "S-G/S-G/R*U/R*U" " something SOMETHING"
+end
+test test_retro_upper5
+def "TEFT" "tèśtîñg"
+def "RUP" "{*<}"
+step "TEFT/RUP" " TÈŚTÎÑG"
+end
+test test_retro_upper6
+def "ST" "it is"
+def "RUP" "{*<}"
+step "ST/RUP" " it IS"
+end
+test test_retro_upper7
+def "TEFT" "test"
+def "W-G" "{^ing with}"
+def "RUP" "{*<}"
+step "TEFT/RUP/W-G" " TESTing with"
+end
+test test_retro_upper8
+def "TEFT" "test"
+def "W-G" "{^ing with}"
+def "RUP" "{*<}"
+step "TEFT/W-G/RUP" " testing WITH"
+end
+test test_retro_upper9
+def "TEFT" "test"
+def "W-G" "{^ing with}"
+def "RUP" "{*<}"
+step "TEFT/RUP/W-G/W-G" " TESTing withing with"
+end
+test test_retro_upper10
+def "TEFT" "test"
+def "W" "with"
+def "RUP" "{*<}"
+step "TEFT/RUP/W/W" " TEST with with"
+end
+test test_retro_upper11
+def "PREPB" "{~|(^}"
+def "TEFT" "test"
+def "RUP" "{*<}"
+step "PREPB/TEFT/RUP" " (TEST"
+end
+test test_retro_upper12
+def "PRE" "{pre^}"
+def "PREPB" "{~|(^}"
+def "TEFT" "test"
+def "RUP" "{*<}"
+step "PRE/PREPB/TEFT/RUP" " pre(TEST"
+end
+test test_retro_upper13
+def "PEUD" "pid"
+def "TPAOEUL" "file"
+def "H*PB" "{^-^}"
+def "RUP" "{*<}"
+step "PEUD/RUP/H*PB/TPAOEUL" " PID-file"
+end
+test test_retro_upper14
+def "PEUD" "pid"
+def "TPAOEUL" "file"
+def "H*PB" "{^-^}"
+def "RUP" "{*<}"
+step "PEUD/H*PB/TPAOEUL/RUP" " PID-FILE"
+end
+test test_retro_upper15
+def "OEU" "{^/^}"
+def "T*" "{>}{&t}"
+def "A*" "{>}{&a}"
+def "KR*" "{>}{&c}"
+def "O*" "{>}{&o}"
+def "S*" "{>}{&s}"
+def "RUP" "{*<}"
+step "T*/A*/OEU/KR*/O*/S*/RUP" " ta/COS"
+end
+test test_retro_upper16
+def "S*" "{>}{&s}"
+def "T*" "{>}{&t}"
+def "O*" "{>}{&o}"
+def "STA*R" "{^*^}"
+def "*E" "{>}{&e}"
+def "*U" "{>}{&u}"
+def "P*" "{>}{&p}"
+def "PW*" "{>}{&b}"
+def "RUP" "{*<}"
+step "S*/T*/O*/STA*R/*E/*U/P*/PW*/RUP" " sto*EUPB"
+end
+test test_retro_upper17
+def "*U" "{>}{&u}"
+def "S*" "{>}{&s}"
+def "A*" "{>}{&a}"
+def "P-P" "{^.^}"
+def "RUP" "{*<}"
+step "*U/P-P/S*/P-P/A*/P-P/RUP" " u.s.a."
+end
+test test_retro_upper18
+def "TPAO" "foo"
+def "KPATS" "{*-|}"
+def "AES" "{^'s}"
+step "TPAO/AES/KPATS" " Foo's"
+end
+test test_retro_upper19
+def "TPAO" "foo"
+def "KPATS" "{*<}"
+step "TPAO" " foo"
+step "KPATS" " FOO"
+step "*" " foo"
+end
+test test_retro_upper20
+def "TPAO" "foo"
+def "KPATS" "{*<}"
+opt spaces_after
+step "TPAO" "foo "
+step "KPATS" "FOO "
+step "*" "foo "
+end
+test test_retro_upper21
+def "TEFT" "test"
+def "RUP" "{:retro_case:upper_FIRST_word}"
+step "TEFT/RUP" " TEST"
+end
+test test_lower_first_char_1
+def "TEFT" "{:CASE:Lower_First_Char}TEST"
+step "TEFT" " tEST"
+end
+test test_upper1
+def "TP*U" "{<}"
+def "TEFT" "test"
+def "-G" "{^ing}"
+def "PRE" "{pre^}"
+step "TP*U/TEFT/-G/PRE" " TESTING pre"
+end
+test test_upper2
+def "TP*U" "{<}"
+def "TEFT" "test"
+def "-G" "{^ing}"
+step "TP*U/TEFT/-G/TEFT" " TESTING test"
+end
+test test_upper3
+def "TP*U" "{<}"
+def "ST" "it is"
+step "TP*U/ST" " IT is"
+end
+test test_upper4
+def "TP*U" "{<}"
+def "ST" "it{ }is"
+step "TP*U/ST" " IT is"
+end
+test test_upper5
+def "TP*U" "{<}"
+def "TEFT" "test"
+def "W-G" "{^ing with}"
+step "TP*U/TEFT/W-G" " TESTING with"
+end
+test test_upper6
+def "TP*U" "{<}"
+def "P-" "{foo^}"
+def "-S" "{^bar}"
+step "TP*U/P-/-S" " FOOBAR"
+end
+test test_upper7
+def "TP*U" "{<}"
+def "PRE" "{pre^}"
+def "TEFT" "test"
+def "-G" "{^ing}"
+step "TP*U/PRE/TEFT/-G" " PRETESTING"
+end
+test test_upper8
+def "TP*U" "{<}"
+def "TEFT" "test"
+def "W-G" "{^ing with}"
+step "TP*U/TEFT/W-G/W-G" " TESTING withing with"
+end
+test test_upper9
+def "TP*U" "{<}"
+def "TEFT" "test"
+def "W" "with"
+step "TP*U/TEFT/W/W" " TEST with with"
+end
+test test_upper10
+def "TEFT" "{:case:upper_first_word}test"
+def "-G" "{^ing}"
+step "TEFT/-G" " TESTING"
+end
+test test_attach_glue_and_carry_capitalize
+def "PH*" "{&m}"
+def "KW-GS" "{~|\"}"
+step "PH*/KW-GS" " m \""
+end
+test test_fingerspelling_retro_meta1
+def "K" "{&c}"
+def "A" "{&a}"
+def "T" "{&t}"
+def "UP" "{*<}"
+step "K/A/T" " cat"
+step "UP" " CAT"
+step "*" " cat"
+end
+test test_fingerspelling_retro_meta2
+def "TPH" "{>}{&n}"
+def "O" "{>}{&o}"
+def "UP" "{*<}"
+step "TPH/O/UP" " NO"
+end
+test test_fingerspelling_retro_meta3
+def "TEFT" "{>}{&n}{>}{&o}{*<}"
+step "TEFT" " NO"
+end
+test test_word_1
+def "KA*PS" "{MODE:CAPS}"
+def "TEFT" "test"
+def "-G" "{^ing}"
+def "RUP" "{*-|}"
+step "KA*PS/TEFT/-G" " TESTING"
+step "RUP" " TESTING"
+end
+test test_word_2
+def "KA*PS" "{MODE:CAPS}"
+def "R*FT" "{MODE:RESET}"
+def "TEFT" "test"
+def "-G" "{^ing}"
+def "RUL" "{*>}"
+step "KA*PS/TEFT/-G" " TESTING"
+step "R*FT/RUL" " tESTING"
+end
+test test_cat_burger_1
+def "KAT" "cat"
+def "O*PB" "{^on}"
+def "PWURG" "{*-|}{^burg}"
+def "*ER" "{^er}"
+def "PWURG/*ER" "burger"
+step "KAT/O*PB/PWURG" " Cattonburg"
+step "*ER" " catton burger"
+end
+test test_cat_burger_2
+def "KAT" "cat"
+def "O*PB" "{^on}"
+def "PWURG" "{*-|}{^burg}"
+def "*ER" "{^er}"
+step "KAT/O*PB/PWURG" " Cattonburg"
+step "*ER" " Cattonburger"
+end
+test test_mirrored_capitalize
+def "KPA" "{}{-|}"
+def "TEFT" "{~|na^}{~|no^}{~|wri^}mo"
+step "KPA/TEFT" " NaNoWriMo"
+end
+test test_mode_1a
+def "PHO*D" "{MODE:CAMEL}"
+def "TEFT" "test"
+opt spaces_after
+step "TEFT" "test "
+step "PHO*D" "test "
+step "TEFT" "testtest"
+step "TEFT" "testtestTest"
+end
+test test_mode_1b
+def "PHO*D" "{MODE:CAMEL}"
+def "TEFT" "test"
+opt spaces_before
+step "TEFT" " test"
+step "PHO*D" " test"
+step "TEFT" " testtest"
+step "TEFT" " testtestTest"
+end
+test test_mode_2a
+def "PHO*D" "{MODE:CAMEL}"
+def "TEFT" "test"
+def "TKPWHRAOU" "{&g}{&l}{&u}{&e}"
+opt spaces_after
+step "PHO*D" ""
+step "TEFT" "test"
+step "TKPWHRAOU" "testGlue"
+end
+test test_mode_2b
+def "PHO*D" "{MODE:CAMEL}"
+def "TEFT" "test"
+def "TKPWHRAOU" "{&g}{&l}{&u}{&e}"
+opt spaces_before
+step "PHO*D" ""
+step "TEFT" "test"
+step "TKPWHRAOU" "testGlue"
+end
+test test_mode_3a
+def "PHO*D" "{MODE:CAMEL}"
+def "TEFT" "test"
+def "TKPWHRAOU" "{&g}{&l}{&u}{&e}"
+opt spaces_after
+step "PHO*D" ""
+step "TKPWHRAOU" "glue"
+step "TEFT" "glueTest"
+end
+test test_mode_3b
+def "PHO*D" "{MODE:CAMEL}"
+def "TEFT" "test"
+def "TKPWHRAOU" "{&g}{&l}{&u}{&e}"
+opt spaces_before
+step "PHO*D" ""
+step "TKPWHRAOU" "glue"
+step "TEFT" "glueTest"
+end
+test test_mode_4
+def "PHO*D" "{:mode:Camel}"
+def "TEFT" "test"
+def "TKPWHRAOU" "{&g}{&l}{&u}{&e}"
+step "PHO*D" ""
+step "TKPWHRAOU" "glue"
+step "TEFT" "glueTest"
+end
+test test_fingerspelling_1a
+def "K" "{&c}"
+def "A" "{&a}"
+def "T" "{&t}"
+opt spaces_after
+step "K/A/T" "cat "
+end
+test test_fingerspelling_1b
+def "K" "{&c}"
+def "A" "{&a}"
+def "T" "{&t}"
+step "K/A/T" " cat"
+end
+test test_fingerspelling_2a
+def "K" "{-|}{&c}"
+def "A" "{-|}{&a}"
+def "T" "{-|}{&t}"
+opt spaces_after
+step "K/A/T" "CAT "
+end
+test test_fingerspelling_2b
+def "K" "{-|}{&c}"
+def "A" "{-|}{&a}"
+def "T" "{-|}{&t}"
+step "K/A/T" " CAT"
+end
+test test_numbers_1a
+def "" ""
+opt spaces_after
+step "1-9" "19 "
+step "-79" "1979 "
+step "*" "19 "
+step "*" ""
+end
+test test_numbers_1b
+def "" ""
+step "1-9" " 19"
+step "-79" " 1979"
+step "*" " 19"
+step "*" ""
+end
+test test_raw_1a
+def "" ""
+opt spaces_after
+step "RAU" "RAU "
+step "TEGT" "RAU TEGT "
+step "*" "RAU "
+step "*" ""
+end
+test test_raw_1b
+def "" ""
+step "RAU" " RAU"
+step "TEGT" " RAU TEGT"
+step "*" " RAU"
+step "*" ""
+end
+test test_bug287
+def "*6" "a"
+def "R*S" "{*+}"
+step "*6" " a"
+step "R*S" " a a"
+end
+test test_bug470
+def "0EU8" "80"
+def "R*S" "{*+}"
+step "0EU8" " 80"
+step "R*S" " 8080"
+end
+test test_bug851
+def "KUPBTS" "countries"
+def "R-R" "{^}{#Return}{^}{-|}"
+opt spaces_after
+step "KUPBTS" "countries "
+step "R-R" "countries"
+end
+test test_bug849_1
+def "-P" "."
+def "*P" "{*}"
+def "TKAOU" "due"
+def "TKAO*U" "dew"
+step "TKAOU" " due"
+step "-P" " due ."
+step "*P" " dew"
+end
+test test_bug849_2
+def "KPA*" "{^}{-|}"
+def "*P" "{*}"
+def "TKAOU" "due"
+def "TKAO*U" "dew"
+step "KPA*" ""
+step "TKAOU" "Due"
+step "*P" "Dew"
+end
+test test_carry_upper_spacing1
+def "TEFT" "{<}test"
+def "-G" "{^ing}"
+def "S-P" "{^ ^}"
+def "S-G" "something"
+step "TEFT/-G" " TESTING"
+step "S-P" " TESTING "
+step "S-G" " TESTING something"
+end
+test test_carry_upper_spacing2
+def "TEFT" "{<}test"
+def "W-G" "{^ing with}"
+def "S-G" "something"
+step "TEFT/W-G" " TESTING with"
+step "S-G" " TESTING with something"
+end
+test test_carry_upper_spacing3
+def "TEFT" "{<}test"
+def "-G" "{^ing}"
+def "R-R" "{^\n^}"
+def "S-G" "something"
+step "TEFT/-G" " TESTING"
+step "R-R" " TESTING\n"
+step "S-G" " TESTING\nsomething"
+end
+test test_carry_upper_spacing4
+def "TEFT" "{<}test"
+def "W-G" "{^ing\twith}"
+step "TEFT/W-G" " TESTING\twith"
+step "W-G" " TESTING\twithing\twith"
+end
+test test_carry_upper_spacing5
+def "TEFT" "{<}test"
+def "-G" "{^ing}"
+def "TA*B" "{^\t^}"
+def "S-G" "something"
+step "TEFT/-G" " TESTING"
+step "TA*B" " TESTING\t"
+step "S-G" " TESTING\tsomething"
+end
+test test_carry_upper_spacing6
+def "TEFT" "{<}test"
+def "W-G" "{^ing\nwith}"
+step "TEFT/W-G" " TESTING\nwith"
+step "W-G" " TESTING\nwithing\nwith"
+end
+test test_bug961
+def "PHAED" "made"
+def "KWREUS" "{^ies}"
+opt spaces_after
+step "PHAED/KWREUS" "madies "
+step "*" "made "
+end
+test test_bug966_1
+def "-G" "{^ing}"
+def "KPA*L" "{<}"
+def "TKPWAEUPL" "game"
+step "KPA*L/TKPWAEUPLG" " GAMING"
+end
+test test_bug966_2
+def "-G" "{^ing}"
+def "KPA*L" "{<}"
+def "TKPWAEUPL" "game"
+step "KPA*L/TKPWAEUPL/-G/*" " GAME"
+end
+test test_bug980
+def "PUFRPB" "punch"
+def "HRAOEUPB" "line"
+def "PUFRPB/HRAOEUPB" "punchline"
+def "-S" "{^s}"
+def "AFPS" "{*?}"
+step "PUFRPB/HRAOEUPBS" " punchlines"
+step "AFPS" " punch lines"
+end
+test test_not_a_macro_1
+def "TEFT" "="
+step "TEFT" " ="
+end
+test test_not_a_macro_2
+def "TEFT" "=="
+step "TEFT" " =="
+end
+test test_not_a_macro_3
+def "TEFT" "=>"
+step "TEFT" " =>"
+end
+test test_not_a_macro_4
+def "TEFT" "== 0"
+step "TEFT" " == 0"
+end
+test test_not_a_macro_5
+def "TEFT" "=not a macro"
+step "TEFT" " =not a macro"
+end
+test test_not_a_macro_6
+def "TEFT" "=not a macro:"
+step "TEFT" " =not a macro:"
+end
+test test_bad_macro_1
+def "TEFT" "=not_a_known_macro"
+raise "TEFT"
+end
+test test_bad_macro_2
+def "1" "=undo:param"
+def "2" "=repeat_last_stroke:param"
+def "3" "=retrospective_toggle_asterisk:param"
+def "4" "=retrospective_delete_space:param"
+def "5" "=retrospective_insert_space:param"
+raise "1"
+raise "2"
+raise "3"
+raise "4"
+raise "5"
+end
+test test_valid_macro_1
+def "1" "=undo"
+def "2" "=undo:"
+step "1" ""
+step "2" ""
+end
+test test_meta_attach_default
+def "TEFT" "test"
+def "AT" "{:attach:attach}"
+step "TEFT/AT/TEFT" " testattachtest"
+end
+test test_meta_attach_infix
+def "TEFT" "test"
+def "AT" "{:attach:^attach^}"
+step "TEFT/AT/TEFT" " testattachtest"
+end
+test test_meta_attach_prefix
+def "TEFT" "test"
+def "AT" "{:attach:attach^}"
+step "TEFT/AT/TEFT" " test attachtest"
+end
+test test_meta_attach_suffix
+def "TEFT" "test"
+def "AT" "{:attach:^attach}"
+step "TEFT/AT/TEFT" " testattach test"
+end
+test test_prefix_strokes
+def "/S" "{prefix^}"
+def "S" "{^suffix}"
+def "O" "{O'^}{$}"
+step "S/S/O/S/S" " prefixsuffix O'prefixsuffix"
+end
+test test_conditionals_1
+def "*" "=undo"
+def "S-" "{=(?i)t/true/false}"
+def "TP-" "FALSE"
+def "T-" "TRUE"
+step "S-" " false"
+step "TP-" " false FALSE"
+step "*" " false"
+step "T-" " true TRUE"
+step "*" " false"
+step "S-" " false false"
+step "TP-" " false false FALSE"
+step "*" " false false"
+step "T-" " true true TRUE"
+end
+test test_conditionals_2
+def "1" "{=(?i)([8aeiouxy]|11|dei|gn|ps|s[bcdfglmnpqrtv]|z)/agli/ai}"
+def "2" "oc{^}chi"
+def "3" "dei"
+def "4" "sti{^}vali"
+step "1" " ai"
+step "2" " agli occhi"
+step "1" " agli occhi ai"
+step "3" " agli occhi agli dei"
+step "1" " agli occhi agli dei ai"
+step "4" " agli occhi agli dei agli stivali"
+end
+test test_conditionals_3
+def "1" "{:if_next_matches:(?i)([8aeiouxy]|11|dei|gn|ps|s[bcdfglmnpqrtv]|z)/agli/ai}"
+def "2" "chi"
+def "3" "oc{^}chi"
+def "4" "dei"
+def "5" "sti{^}vali"
+opt spaces_after
+step "2" "chi "
+step "1" "chi ai "
+step "3" "chi agli occhi "
+step "1" "chi agli occhi ai "
+step "4" "chi agli occhi agli dei "
+step "1" "chi agli occhi agli dei ai "
+step "5" "chi agli occhi agli dei agli stivali "
+end
+test test_conditionals_4
+def "1" "{=(?i)([8aeiouxy]|11|dei|gn|ps|s[bcdfglmnpqrtv]|z)/agli/ai}"
+def "2" "{=(?i)([8aeiouxy]|11|dei|gn|ps|s[bcdfglmnpqrtv]|z)/cogli/coi}"
+def "3" "ci"
+step "1/2/1/3" " ai cogli ai ci"
+end
+test test_conditionals_5
+def "1" "{=(?i)([8aeiouxy]|11|dei|gn|ps|s[bcdfglmnpqrtv]|z)/agli/ai}"
+def "2" "{=(?i)([8aeiouxy]|11|dei|gn|ps|s[bcdfglmnpqrtv]|z)/cogli/coi}"
+def "3" "ci"
+opt spaces_after
+step "1/2/1/3" "ai cogli ai ci "
+end
+test test_conditionals_6
+def "*" "=undo"
+def "S-" "{=(?i)tr\\/ue/tr\\/ue/fa\\\\lse}"
+def "TP-" "FA\\LSE"
+def "T-" "TR/UE"
+step "S-" " fa\\lse"
+step "TP-" " fa\\lse FA\\LSE"
+step "*" " fa\\lse"
+step "T-" " tr/ue TR/UE"
+step "*" " fa\\lse"
+step "S-" " fa\\lse fa\\lse"
+step "TP-" " fa\\lse fa\\lse FA\\LSE"
+step "*" " fa\\lse fa\\lse"
+step "T-" " tr/ue tr/ue TR/UE"
+end

@@ -1,0 +1,9 @@
+[package]
+name = "plover-frontend"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+plover-backend = { path = "../backend" }
+plover-api = { path = "../api" }

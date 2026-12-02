@@ -1,0 +1,95 @@
+name: Bug Report
+description: Report a bug in Plover-life (Desktop GUI or Headless Console)
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Plover-life Version
+      description: Version shown in the About popover or console, or the commit SHA if built from source.
+      placeholder: e.g. v0.1.0
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Windows
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Linux (.deb)
+        - Linux (.AppImage)
+        - Linux (built from source)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Run Mode
+      options:
+        - Desktop GUI
+        - Headless / Console CLI
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: Choose the closest area (Edit History is dictionary edit history; WebSocket API is for external tools; Upstream is for Plover / Lapwing / external issues).
+      options:
+        - Translation
+        - Search
+        - Dictionaries
+        - Modal / MO
+        - Machine / Protocol
+        - WebSocket API
+        - Edit History
+        - Paper Tape
+        - OS Hooks
+        - Headless / CLI
+        - Desktop UI
+        - Upstream
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: theory
+    attributes:
+      label: Theory & Dictionaries
+      description: Optional — which theory or dictionaries were active.
+      placeholder: e.g. Lapwing, Plover, custom JSON
+    validations:
+      required: false
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe what went wrong and what you expected to happen instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      description: Strokes entered, CLI commands run, or UI steps that trigger the issue.
+      placeholder: |
+        1. ...
+        2. ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / Output / Screenshots
+      description: Optional — terminal output, error messages, or screenshots.
+    validations:
+      required: false
