@@ -6,25 +6,54 @@
 //! `-FRPB` pick control/shift/super/alt, and the ender must be `-LGTS`.
 
 
-use super::{letters, list, pairs, text, Stroke};
+use super::{list, pairs, text, Stroke};
 use crate::json::Value;
 
 pub(crate) struct Tables {
     ender: String,
     ender_bits: u32,
-    /// Right-hand key → modifier name, innermost first.
-    modifiers: Vec<(char, String)>,
-    spelling: Vec<(String, String)>,
-    /// Left-hand shape → key names for the variants `""`, `A`, `O`, `AO`.
-    symbols: Vec<(String, Vec<String>)>,
+    /// Right-hand key bit → modifier name, innermost first.
+    modifiers: Vec<(u32, String)>,
+    /// Sorted `(bits, key_name)` for `LEFT | V1 | V2`.
+    spelling: Vec<(u32, String)>,
+    /// Sorted `(bits, [v0, v1, v2, v3])` for `LEFT`.
+    symbols: Vec<(u32, Vec<String>)>,
 }
 
 const BIT_HASH: u32 = 1 << 0;
+const BIT_S: u32 = 1 << 1;
+const BIT_T: u32 = 1 << 2;
+const BIT_K: u32 = 1 << 3;
+const BIT_P: u32 = 1 << 4;
+const BIT_W: u32 = 1 << 5;
+const BIT_R_L: u32 = 1 << 7;
+const MASK_LEFT: u32 = 0b111_1111 << 1;
+const BIT_A: u32 = 1 << 8;
+const BIT_O: u32 = 1 << 9;
+const MASK_V1: u32 = BIT_A | BIT_O;
+const BIT_STAR: u32 = 1 << 10;
+const MASK_V2: u32 = 0b11 << 11;
 const MASK_FRPB: u32 = 0b1111 << 13; // -F -R -P -B
 const MASK_LGTSDZ: u32 = 0b11_1111 << 17; // -L -G -T -S -D -Z
 
+const LEFT: [&str; 7] = ["S-", "T-", "K-", "P-", "W-", "H-", "R-"];
+const SPELLING_KEYS: [&str; 11] = ["S-", "T-", "K-", "P-", "W-", "H-", "R-", "A-", "O-", "-E", "-U"];
+
+fn side_bits(text: &str, keys: &[&'static str]) -> u32 {
+    let mut rest = text;
+    let mut s = Stroke::EMPTY;
+    for key in keys {
+        let letter = key.trim_matches('-');
+        if let Some(after) = rest.strip_prefix(letter) {
+            s = s.with(key);
+            rest = after;
+        }
+    }
+    s.bits()
+}
+
 pub(crate) fn read(v: &Value) -> Result<Tables, String> {
-    let modifiers: Vec<(char, String)> = list(&v, "modifiers")?
+    let raw_modifiers: Vec<(char, String)> = list(&v, "modifiers")?
         .iter()
         .map(|pair| match pair {
             Value::Array(p) => match (p.first().and_then(Value::as_str), p.get(1).and_then(Value::as_str)) {
@@ -34,8 +63,8 @@ pub(crate) fn read(v: &Value) -> Result<Tables, String> {
             _ => Err("a modifier is [key, name]".to_owned()),
         })
         .collect::<Result<_, _>>()?;
-    let spelling: Vec<(String, String)> = pairs(&v, "spelling")?.iter().map(|(k, v)| Ok((k.clone(), v.as_str().ok_or("spelling: text")?.to_owned()))).collect::<Result<_, String>>()?;
-    let symbols: Vec<(String, Vec<String>)> = pairs(&v, "symbols")?.iter().map(|(k, v)| Ok((k.clone(), four(v)?))).collect::<Result<_, String>>()?;
+    let raw_spelling: Vec<(String, String)> = pairs(&v, "spelling")?.iter().map(|(k, v)| Ok((k.clone(), v.as_str().ok_or("spelling: text")?.to_owned()))).collect::<Result<_, String>>()?;
+    let raw_symbols: Vec<(String, Vec<String>)> = pairs(&v, "symbols")?.iter().map(|(k, v)| Ok((k.clone(), four(v)?))).collect::<Result<_, String>>()?;
     let ender = text(&v, "ender")?.to_owned();
     super::keys_in(&ender, "LGTSDZ").map_err(|k| format!("ender: {k} is not in -LGTSDZ"))?;
     // An empty ender would take every stroke with no -LGTSDZ.
@@ -44,21 +73,35 @@ pub(crate) fn read(v: &Value) -> Result<Tables, String> {
     }
     let ender_bits = Stroke::from_keys(ender.chars().map(right_key)).bits();
     let mut seen = String::new();
-    for (key, name) in &modifiers {
-        if !"FRPB".contains(*key) || seen.contains(*key) {
+    let mut modifiers = Vec::with_capacity(raw_modifiers.len());
+    for (key, name) in raw_modifiers {
+        if !"FRPB".contains(key) || seen.contains(key) {
             return Err(format!("modifiers: {name} has {key}, not one of -FRPB of its own"));
         }
-        seen.push(*key);
+        seen.push(key);
+        modifiers.push((Stroke::from_keys([right_key(key)]).bits(), name));
     }
-    for (k, _) in &spelling {
-        super::keys_in(k, "STKPWHRAOEU").map_err(|k| format!("spelling: {k} is not in STKPWHRAOEU"))?;
+    let mut spelling = Vec::with_capacity(raw_spelling.len());
+    for (k, val) in raw_spelling {
+        super::keys_in(&k, "STKPWHRAOEU").map_err(|k| format!("spelling: {k} is not in STKPWHRAOEU"))?;
         if k.is_empty() {
             return Err("spelling: a letter has keys".into());
         }
+        let b = side_bits(&k, &SPELLING_KEYS);
+        if !spelling.iter().any(|&(eb, _)| eb == b) {
+            spelling.push((b, val));
+        }
     }
-    for (k, _) in &symbols {
-        super::keys_in(k, "STKPWHR").map_err(|k| format!("symbols: {k} is not left-hand keys"))?;
+    spelling.sort_unstable_by_key(|&(b, _)| b);
+    let mut symbols = Vec::with_capacity(raw_symbols.len());
+    for (k, row) in raw_symbols {
+        super::keys_in(&k, "STKPWHR").map_err(|k| format!("symbols: {k} is not left-hand keys"))?;
+        let b = side_bits(&k, &LEFT);
+        if !symbols.iter().any(|&(eb, _)| eb == b) {
+            symbols.push((b, row));
+        }
     }
+    symbols.sort_unstable_by_key(|&(b, _)| b);
     Ok(Tables { ender, ender_bits, modifiers, spelling, symbols })
 }
 
@@ -70,35 +113,36 @@ pub(super) fn four(v: &Value) -> Result<Vec<String>, String> {
     }
 }
 
-const LEFT: [&str; 7] = ["S-", "T-", "K-", "P-", "W-", "H-", "R-"];
-
 pub(crate) fn lookup_in(t: &Tables, stroke: Stroke) -> Option<String> {
     // With `#` the Python code fails to split the left hand, so no entry.
     let bits = stroke.bits();
     if bits & (BIT_HASH | MASK_LGTSDZ) != t.ender_bits || bits & MASK_FRPB == 0 {
         return None;
     }
-    let modifiers = letters(stroke, &["-F", "-R", "-P", "-B"]);
-    let shape = letters(stroke, &LEFT);
-    let vowel1 = letters(stroke, &["A-", "O-"]);
-    let vowel2 = letters(stroke, &["-E", "-U"]);
+    let left_bits = bits & MASK_LEFT;
+    let v1_bits = bits & MASK_V1;
+    let v2_bits = bits & MASK_V2;
 
-    let character: String = if shape.is_empty() && vowel1.is_empty() && vowel2.is_empty() {
+    let character: String = if (left_bits | v1_bits | v2_bits) == 0 {
         // Modifiers on their own.
         String::new()
-    } else if stroke.contains("*") {
+    } else if bits & BIT_STAR != 0 {
         // Symbols: the shape picks the key, A and O pick the variant.
-        let row = &t.symbols.iter().find(|(k, _)| *k == shape)?.1;
-        let variant = usize::from(vowel1.contains('A')) + 2 * usize::from(vowel1.contains('O'));
+        let pos = t.symbols.binary_search_by_key(&left_bits, |&(b, _)| b).ok()?;
+        let row = &t.symbols[pos].1;
+        let variant = usize::from(bits & BIT_A != 0) + 2 * usize::from(bits & BIT_O != 0);
         let name = &row[variant];
         if name.is_empty() {
             return None;
         }
         name.clone()
-    } else if vowel1 == "AO" && vowel2.is_empty() {
+    } else if v1_bits == MASK_V1 && v2_bits == 0 {
         // Digits: -R -W -K -S count 1 2 4 8. With T and P, an F-key.
-        let count = [('R', 1), ('W', 2), ('K', 4), ('S', 8)].iter().filter(|(c, _)| shape.contains(*c)).map(|(_, n)| n).sum::<u32>();
-        if shape.contains('T') && shape.contains('P') {
+        let count = u32::from(bits & BIT_R_L != 0)
+            + 2 * u32::from(bits & BIT_W != 0)
+            + 4 * u32::from(bits & BIT_K != 0)
+            + 8 * u32::from(bits & BIT_S != 0);
+        if (bits & (BIT_T | BIT_P)) == (BIT_T | BIT_P) {
             if count > 12 {
                 return None;
             }
@@ -110,20 +154,27 @@ pub(crate) fn lookup_in(t: &Tables, stroke: Stroke) -> Option<String> {
             count.to_string()
         }
     } else {
-        let entry = format!("{shape}{vowel1}{vowel2}");
-        t.spelling.iter().find(|(k, _)| *k == entry)?.1.clone()
+        let key = left_bits | v1_bits | v2_bits;
+        let pos = t.spelling.binary_search_by_key(&key, |&(b, _)| b).ok()?;
+        t.spelling[pos].1.clone()
     };
 
-    if modifiers.is_empty() {
-        return None;
-    }
     let mut combo = character;
-    for (key, name) in &t.modifiers {
-        if modifiers.contains(*key) {
-            combo = format!("{name}({combo})");
+    for (mod_bit, name) in &t.modifiers {
+        if bits & *mod_bit != 0 {
+            let mut next = String::with_capacity(name.len() + combo.len() + 2);
+            next.push_str(name);
+            next.push('(');
+            next.push_str(&combo);
+            next.push(')');
+            combo = next;
         }
     }
-    Some(format!("{{^}}{{#{combo}}}{{^}}"))
+    let mut out = String::with_capacity(combo.len() + 9);
+    out.push_str("{^}{#");
+    out.push_str(&combo);
+    out.push_str("}{^}");
+    Some(out)
 }
 
 /// Every stroke that can write something: any left hand, vowels and star,

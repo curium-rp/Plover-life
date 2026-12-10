@@ -2470,7 +2470,7 @@ dependencies = [
 
 [[package]]
 name = "plover-api"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "libc",
  "plover-backend",
@@ -2479,21 +2479,21 @@ dependencies = [
 
 [[package]]
 name = "plover-backend"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "rusqlite",
 ]
 
 [[package]]
 name = "plover-console"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "plover-frontend",
 ]
 
 [[package]]
 name = "plover-frontend"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "plover-api",
  "plover-backend",
@@ -2501,7 +2501,7 @@ dependencies = [
 
 [[package]]
 name = "plover-life"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "plover-console",
  "plover-frontend",
@@ -2511,7 +2511,7 @@ dependencies = [
 
 [[package]]
 name = "plover-tests"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "plover-api",
  "plover-backend",

@@ -41,4 +41,5 @@ FunctionEnd
   ; Remove only our disposable WebView2 cache subfolder if EBWebView exists inside it.
   IfFileExists "$INSTDIR\webview\EBWebView\*.*" 0 +2
     RMDir /r "$INSTDIR\webview"
+  RMDir "$INSTDIR"
 !macroend

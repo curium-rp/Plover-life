@@ -22,7 +22,7 @@ pub use role::Role;
 use std::borrow::{Borrow, Cow};
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -30,6 +30,86 @@ use std::{fmt, fs, io};
 
 use crate::json;
 use crate::stroke::Stroke;
+
+/// Fast non-cryptographic hasher (FxHash-style) for internal lookup tables
+/// keyed by `Outline` (1–3 `u32`s) or short dictionary/lexeme strings.
+/// Zero extra crates, zero extra memory.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct FastBuildHasher;
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FastHasher(u64);
+
+const FX_K: u64 = 0x517c_c1b7_2722_0a95;
+
+impl FastHasher {
+    #[inline]
+    fn mix(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(FX_K);
+    }
+}
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            self.mix(u64::from_ne_bytes(bytes[..8].try_into().unwrap()));
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            self.mix(u32::from_ne_bytes(bytes[..4].try_into().unwrap()) as u64);
+            bytes = &bytes[4..];
+        }
+        if bytes.len() >= 2 {
+            self.mix(u16::from_ne_bytes(bytes[..2].try_into().unwrap()) as u64);
+            bytes = &bytes[2..];
+        }
+        if let Some(&b) = bytes.first() {
+            self.mix(b as u64);
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.mix(i as u64);
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.mix(i as u64);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.mix(i as u64);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.mix(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.mix(i as u64);
+    }
+}
+
+impl BuildHasher for FastBuildHasher {
+    type Hasher = FastHasher;
+    #[inline]
+    fn build_hasher(&self) -> FastHasher {
+        FastHasher(0)
+    }
+}
+
+pub(crate) type FastMap<K, V> = HashMap<K, V, FastBuildHasher>;
+pub(crate) type FastSet<T> = std::collections::HashSet<T, FastBuildHasher>;
 
 /// A byte range inside a shared translation text buffer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -264,54 +344,71 @@ impl Notation {
             .collect()
     }
 
+    /// Appends one stroke as Plover writes it (RTF/CRE) to `out`.
+    #[inline]
+    pub(crate) fn write_to(self, stroke: Stroke, out: &mut String) {
+        let bits = stroke.bits();
+        if self.numbers && (bits & 1 != 0) && (bits & DIGIT_MASK != 0) {
+            digits_for_to(bits, out);
+        } else {
+            stroke.write_outline_to(out);
+        }
+    }
+
     /// One stroke as Plover writes it (RTF/CRE). With numbers, the number key
     /// and keys that have a digit become digits: `#S` is `1`, `#S-T` is
     /// `1-9`, `#W-S` stays as it is (ported from plover_stroke's
     /// `stroke_to_str`).
     pub fn write(self, stroke: Stroke) -> String {
-        if self.numbers && stroke.contains("#") && DIGIT_KEYS.iter().any(|(k, _)| stroke.contains(k)) {
-            digits_for(stroke)
-        } else {
-            stroke.to_outline()
-        }
+        let mut out = String::with_capacity(stroke.bits().count_ones() as usize + 1);
+        self.write_to(stroke, &mut out);
+        out
     }
 
     /// Strokes joined by `/`.
     pub fn write_outline(self, outline: &[Stroke]) -> String {
-        outline.iter().map(|s| self.write(*s)).collect::<Vec<_>>().join("/")
+        let mut out = String::with_capacity(outline.len() * 6);
+        for (i, &s) in outline.iter().enumerate() {
+            if i > 0 {
+                out.push('/');
+            }
+            self.write_to(s, &mut out);
+        }
+        out
     }
 }
 
-/// Keys that have a digit when the number key is down.
-const DIGIT_KEYS: [(&str, char); 10] = [
-    ("S-", '1'), ("T-", '2'), ("P-", '3'), ("H-", '4'), ("A-", '5'),
-    ("O-", '0'), ("-F", '6'), ("-P", '7'), ("-L", '8'), ("-T", '9'),
-];
+/// Bitmask of keys that have a digit when the number key (`#`, bit 0) is down.
+const DIGIT_MASK: u32 =
+    (1 << 1) | (1 << 2) | (1 << 4) | (1 << 6) | (1 << 8) | (1 << 9) | (1 << 13) | (1 << 15) | (1 << 17) | (1 << 19);
+const DIGIT_MIDDLE: u32 = 0b1_1111 << 8;
+const DIGIT_CHARS: [u8; 23] = *b"#12K3W4R50*EU6R7B8G9SDZ";
 
-fn digits_for(stroke: Stroke) -> String {
-    let keys = stroke.keys();
-    let implicit = keys.iter().any(|k| matches!(*k, "A-" | "O-" | "*" | "-E" | "-U"));
-    let mut hyphen = !implicit;
-    let mut out = String::new();
-    for key in keys {
-        if key == "#" {
-            continue;
-        }
-        if hyphen && key.starts_with('-') {
+#[inline]
+fn digits_for_to(bits: u32, out: &mut String) {
+    let mut need_hyphen = (bits & DIGIT_MIDDLE) == 0;
+    let mut rem = bits & !1;
+    while rem != 0 {
+        let i = rem.trailing_zeros() as usize;
+        rem &= rem - 1;
+        if i >= 13 && need_hyphen {
             out.push('-');
-            hyphen = false;
+            need_hyphen = false;
         }
-        match DIGIT_KEYS.iter().find(|(k, _)| *k == key) {
-            Some((_, d)) => out.push(*d),
-            None => out.push_str(key.trim_matches('-')),
-        }
+        out.push(DIGIT_CHARS[i] as char);
     }
-    out
 }
 
 /// Writes strokes as a dictionary key: `TKPWO/-G`.
 pub fn outline_text(outline: &[Stroke]) -> String {
-    outline.iter().map(|s| s.to_outline()).collect::<Vec<_>>().join("/")
+    let mut out = String::with_capacity(outline.len() * 6);
+    for (i, &s) in outline.iter().enumerate() {
+        if i > 0 {
+            out.push('/');
+        }
+        s.write_outline_to(&mut out);
+    }
+    out
 }
 
 /// One dictionary in a [`DictionaryStack`].
@@ -326,6 +423,17 @@ pub trait Dictionary: Send {
     /// have it. Takes `&mut self` because modal dictionaries track the
     /// strokes they have seen.
     fn lookup(&mut self, outline: &[Stroke]) -> Option<String>;
+
+    /// Like [`lookup`](Self::lookup), borrowing from the dictionary buffer when possible.
+    fn lookup_str(&mut self, outline: &[Stroke]) -> Option<Cow<'_, str>> {
+        self.lookup(outline).map(Cow::Owned)
+    }
+
+    /// Whether this dictionary may contain `/WORD` prefix outlines (starting
+    /// with `Stroke::EMPTY`). Returning `false` skips prefix probes completely.
+    fn has_prefix(&self) -> bool {
+        true
+    }
 
     /// Called once after every stroke has been translated (Plover's
     /// `stroked` hook). Only stateful dictionaries need it.
@@ -439,8 +547,8 @@ pub(crate) fn file_name(path: &Path) -> String {
 pub(crate) fn read_entries(
     entries: &[(String, json::Value)],
     notation: Notation,
-) -> (HashMap<Outline, String>, usize) {
-    let mut table = HashMap::with_capacity(entries.len());
+) -> (FastMap<Outline, String>, usize) {
+    let mut table = FastMap::with_capacity_and_hasher(entries.len(), FastBuildHasher);
     let mut invalid = 0;
     for (key, value) in entries {
         match (notation.parse(key), value.as_str()) {
@@ -453,18 +561,58 @@ pub(crate) fn read_entries(
     (table, invalid)
 }
 
-pub(crate) fn longest<V>(table: &HashMap<Outline, V>) -> usize {
+pub(crate) fn longest<V, S>(table: &HashMap<Outline, V, S>) -> usize {
     table.keys().map(|k| k.len()).max().unwrap_or(0)
 }
 
+#[inline]
+fn len_bit(len: usize) -> u64 {
+    1u64 << len.min(63)
+}
+
+#[inline]
+fn bloom_pos(outline: &[Stroke]) -> (usize, u64) {
+    let len = outline.len();
+    let h = if len >= 2 {
+        let a = outline[len - 2].bits() as u64;
+        let b = outline[len - 1].bits() as u64;
+        (a.wrapping_mul(FX_K) ^ b).wrapping_mul(FX_K)
+    } else {
+        (outline[0].bits() as u64).wrapping_mul(FX_K)
+    };
+    let idx = ((h >> 55) & 7) as usize;
+    let bit = 1u64 << ((h >> 49) & 63);
+    (idx, bit)
+}
+
 /// A Plover `.json` dictionary.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct JsonDictionary {
     name: String,
     text: Arc<String>,
-    entries: HashMap<Outline, Span>,
+    entries: FastMap<Outline, Span>,
     longest_key: usize,
+    len_mask: u64,
+    has_prefix: bool,
+    /// Conservative 512-bit-per-length tail-pair filter (1 KB total, fits in L1)
+    /// to skip doomed multi-stroke HashMap probes without L3 cache misses.
+    len_bloom: [[u64; 8]; 16],
     invalid: usize,
+}
+
+impl Default for JsonDictionary {
+    fn default() -> Self {
+        JsonDictionary {
+            name: String::new(),
+            text: Arc::new(String::new()),
+            entries: FastMap::with_hasher(FastBuildHasher),
+            longest_key: 0,
+            len_mask: 0,
+            has_prefix: false,
+            len_bloom: [[0; 8]; 16],
+            invalid: 0,
+        }
+    }
 }
 
 impl JsonDictionary {
@@ -472,12 +620,24 @@ impl JsonDictionary {
     pub fn parse(name: &str, source: &str, notation: Notation) -> Result<JsonDictionary, json::Error> {
         // Rough initial capacities avoid repeated reallocs without building an AST.
         let mut text = String::with_capacity(source.len() / 2);
-        let mut entries = HashMap::with_capacity(source.len() / 28);
+        let mut entries = FastMap::with_capacity_and_hasher(source.len() / 28, FastBuildHasher);
         let mut longest_key = 0usize;
+        let mut len_mask = 0u64;
+        let mut has_prefix = false;
+        let mut len_bloom = [[0u64; 8]; 16];
         let mut invalid = 0usize;
         json::parse_object_strings(source, |key, value| match (notation.parse(key), value) {
             (Some(outline), Some(t)) => {
-                longest_key = longest_key.max(outline.len());
+                let len = outline.len();
+                longest_key = longest_key.max(len);
+                len_mask |= len_bit(len);
+                if outline.first().is_some_and(|s| s.is_empty()) {
+                    has_prefix = true;
+                }
+                if (1..16).contains(&len) {
+                    let (idx, bit) = bloom_pos(&outline);
+                    len_bloom[len][idx] |= bit;
+                }
                 let span = Span::push(&mut text, t);
                 entries.insert(outline, span);
             }
@@ -485,7 +645,7 @@ impl JsonDictionary {
         })?;
         text.shrink_to_fit();
         entries.shrink_to_fit();
-        Ok(JsonDictionary { name: name.to_owned(), text: Arc::new(text), entries, longest_key, invalid })
+        Ok(JsonDictionary { name: name.to_owned(), text: Arc::new(text), entries, longest_key, len_mask, has_prefix, len_bloom, invalid })
     }
 
     pub fn load(path: &Path, notation: Notation) -> Result<JsonDictionary, LoadError> {
@@ -508,6 +668,22 @@ impl JsonDictionary {
 
     #[inline]
     pub fn get(&self, outline: &[Stroke]) -> Option<&str> {
+        let len = outline.len();
+        if len == 0 || len > self.longest_key {
+            return None;
+        }
+        if len < 63 && (self.len_mask & (1u64 << len)) == 0 {
+            return None;
+        }
+        if outline[0].is_empty() && !self.has_prefix {
+            return None;
+        }
+        if (1..16).contains(&len) {
+            let (idx, bit) = bloom_pos(outline);
+            if (self.len_bloom[len][idx] & bit) == 0 {
+                return None;
+            }
+        }
         self.entries.get(outline).map(|s| s.slice(&self.text))
     }
 
@@ -536,14 +712,32 @@ impl JsonDictionary {
     pub fn set(&mut self, outline: Outline, translation: Option<String>) {
         match translation {
             Some(text) => {
-                self.longest_key = self.longest_key.max(outline.len());
+                let len = outline.len();
+                self.longest_key = self.longest_key.max(len);
+                self.len_mask |= len_bit(len);
+                if outline.first().is_some_and(|s| s.is_empty()) {
+                    self.has_prefix = true;
+                }
+                if (1..16).contains(&len) {
+                    let (idx, bit) = bloom_pos(&outline);
+                    self.len_bloom[len][idx] |= bit;
+                }
                 let span = Span::push(Arc::make_mut(&mut self.text), &text);
                 self.entries.insert(outline, span);
             }
             None => {
                 let was = outline.len();
-                if self.entries.remove(&outline).is_some() && was == self.longest_key {
-                    self.longest_key = longest(&self.entries);
+                let was_prefix = outline.first().is_some_and(|s| s.is_empty());
+                if self.entries.remove(&outline).is_some() {
+                    if was == self.longest_key {
+                        self.longest_key = longest(&self.entries);
+                    }
+                    if was < 63 && !self.entries.keys().any(|k| k.len() == was) {
+                        self.len_mask &= !(1u64 << was);
+                    }
+                    if was_prefix {
+                        self.has_prefix = self.entries.keys().any(|k| k.first().is_some_and(|s| s.is_empty()));
+                    }
                 }
             }
         }
@@ -559,6 +753,14 @@ impl Dictionary for JsonDictionary {
     }
     fn lookup(&mut self, outline: &[Stroke]) -> Option<String> {
         self.get(outline).map(str::to_owned)
+    }
+    #[inline]
+    fn lookup_str(&mut self, outline: &[Stroke]) -> Option<Cow<'_, str>> {
+        self.get(outline).map(Cow::Borrowed)
+    }
+    #[inline]
+    fn has_prefix(&self) -> bool {
+        self.has_prefix
     }
     fn as_json(&self) -> Option<&JsonDictionary> {
         Some(self)
@@ -620,8 +822,15 @@ impl DictionaryStack {
     }
 
     /// The most strokes any enabled dictionary looks at.
+    #[inline]
     pub fn longest_key(&self) -> usize {
         self.entries.iter().filter(|e| e.enabled).map(|e| e.dictionary.longest_key()).max().unwrap_or(0)
+    }
+
+    /// Whether any enabled dictionary may contain `/WORD` prefix outlines.
+    #[inline]
+    pub(crate) fn has_prefix(&self) -> bool {
+        self.entries.iter().any(|e| e.enabled && e.dictionary.has_prefix())
     }
 
     /// The translation from the highest dictionary that has the outline.
@@ -630,6 +839,29 @@ impl DictionaryStack {
     pub fn lookup(&mut self, outline: &[Stroke]) -> Option<String> {
         let found = self.lookup_keep_deleted(outline)?;
         (!found.eq_ignore_ascii_case(DELETED)).then_some(found)
+    }
+
+    /// Borrowed lookup with caller-supplied `max_len`, avoiding `longest_key()`
+    /// recomputation and `String` cloning on hot probes.
+    #[inline]
+    pub(crate) fn lookup_str_with_max(&mut self, outline: &[Stroke], max_len: usize) -> Option<Cow<'_, str>> {
+        let len = outline.len();
+        if len == 0 || len > max_len {
+            return None;
+        }
+        let is_prefix = outline[0].is_empty();
+        for e in &mut self.entries {
+            if !e.enabled || len > e.dictionary.longest_key() {
+                continue;
+            }
+            if is_prefix && !e.dictionary.has_prefix() {
+                continue;
+            }
+            if let Some(text) = e.dictionary.lookup_str(outline) {
+                return (!text.eq_ignore_ascii_case(DELETED)).then_some(text);
+            }
+        }
+        None
     }
 
     /// Like [`lookup`](Self::lookup), but returns `{plover:deleted}` as is.
@@ -644,10 +876,11 @@ impl DictionaryStack {
         if len == 0 || len > self.longest_key() {
             return None;
         }
+        let is_prefix = outline[0].is_empty();
         self.entries
             .iter_mut()
             .enumerate()
-            .filter(|(_, e)| e.enabled && len <= e.dictionary.longest_key())
+            .filter(|(_, e)| e.enabled && len <= e.dictionary.longest_key() && (!is_prefix || e.dictionary.has_prefix()))
             .find_map(|(i, e)| e.dictionary.lookup(outline).map(|text| (i, text)))
     }
 

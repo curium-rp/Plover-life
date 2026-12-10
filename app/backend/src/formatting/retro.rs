@@ -1,15 +1,39 @@
 //! Reading back what has been written: past actions, text fragments and
 //! words, last first (Plover's `RetroFormatter`).
 
-use std::sync::OnceLock;
-
-use super::{char_len, drop_last, take_last, word_rx, Action, ActionData};
-use crate::regex::Regex;
+use super::{char_len, drop_last_in_place, take_last, word_iter, Action, ActionData};
 use crate::translation::Translation;
 
-fn fragment_rx() -> &'static Regex {
-    static RX: OnceLock<Regex> = OnceLock::new();
-    RX.get_or_init(|| Regex::new(r"\s*[^\s]+\s*|^\s*$").unwrap())
+/// Zero-allocation scanner matching Plover's `fragment_rx` (`\s*[^\s]+\s*|^\s*$`).
+/// Yields each fragment slice in left-to-right order.
+fn for_each_fragment<'a>(s: &'a str, mut f: impl FnMut(&'a str)) {
+    let mut chars = s.char_indices().peekable();
+    // Consume leading whitespace.
+    while chars.peek().is_some_and(|&(_, c)| c.is_whitespace()) {
+        chars.next();
+    }
+    if chars.peek().is_none() {
+        // Whole string is empty or whitespace: matches `^\s*$`.
+        f(s);
+        return;
+    }
+    let mut start = 0usize;
+    loop {
+        // Consume `[^\s]+`.
+        while chars.peek().is_some_and(|&(_, c)| !c.is_whitespace()) {
+            chars.next();
+        }
+        // Consume trailing `\s*`.
+        while chars.peek().is_some_and(|&(_, c)| c.is_whitespace()) {
+            chars.next();
+        }
+        let end = chars.peek().map_or(s.len(), |&(i, _)| i);
+        f(&s[start..end]);
+        if end == s.len() {
+            break;
+        }
+        start = end;
+    }
 }
 
 pub struct RetroFormatter<'a> {
@@ -33,34 +57,55 @@ impl<'a> RetroFormatter<'a> {
         pending.chain(previous).map(Action::data)
     }
 
-    /// Text fragments (non-space characters plus the spaces after them),
-    /// last first.
-    pub fn last_fragments(&self) -> Vec<String> {
-        let mut out = Vec::new();
+    /// Yields text fragments (non-space characters plus the spaces after them),
+    /// last first, stopping as soon as `on_fragment` returns `false`.
+    fn visit_fragments(&self, mut on_fragment: impl FnMut(&str) -> bool) {
         let mut replace = 0usize;
         let mut next_action: Option<&ActionData> = None;
         let mut current = String::new();
+        let mut combined = String::new();
+        let mut spans: Vec<(usize, usize)> = Vec::new();
         for action in self.last_actions() {
-            let mut part = action.text.clone().unwrap_or_default();
+            let mut part_len = 0usize;
+            combined.clear();
+            if let Some(t) = action.text.as_deref() {
+                combined.push_str(t);
+            }
             if let Some(next) = next_action
-                && next.text.is_some() && !next.prev_attach {
-                    part.push_str(&next.space_char);
-                }
+                && next.text.is_some()
+                && !next.prev_attach
+            {
+                combined.push_str(&next.space_char);
+            }
             if replace > 0 {
-                let len = char_len(&part);
+                let len = char_len(&combined);
                 if len > replace {
-                    part = drop_last(&part, replace);
+                    drop_last_in_place(&mut combined, replace);
                     replace = 0;
+                    part_len = combined.len();
                 } else {
                     replace -= len;
-                    part.clear();
+                    combined.clear();
                 }
+            } else {
+                part_len = combined.len();
             }
-            if !part.is_empty() {
-                let fragments = fragment_rx().find_all(&(part + &current));
-                if let Some((first, rest)) = fragments.split_first() {
-                    out.extend(rest.iter().rev().cloned());
-                    current = first.clone();
+            if part_len > 0 {
+                combined.push_str(&current);
+                spans.clear();
+                let base = combined.as_ptr() as usize;
+                for_each_fragment(&combined, |frag| {
+                    let s = frag.as_ptr() as usize - base;
+                    spans.push((s, s + frag.len()));
+                });
+                if let Some((&(fs, fe), rest)) = spans.split_first() {
+                    for &(rs, re) in rest.iter().rev() {
+                        if !on_fragment(&combined[rs..re]) {
+                            return;
+                        }
+                    }
+                    current.clear();
+                    current.push_str(&combined[fs..fe]);
                 }
             }
             replace += char_len(&action.prev_replace);
@@ -68,8 +113,18 @@ impl<'a> RetroFormatter<'a> {
         }
         // Python: "".isspace() is false, so an empty fragment is yielded too.
         if current.is_empty() || !current.chars().all(char::is_whitespace) {
-            out.push(current.trim_start().to_owned());
+            on_fragment(current.trim_start());
         }
+    }
+
+    /// Text fragments (non-space characters plus the spaces after them),
+    /// last first.
+    pub fn last_fragments(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        self.visit_fragments(|frag| {
+            out.push(frag.to_owned());
+            true
+        });
         out
     }
 
@@ -78,7 +133,11 @@ impl<'a> RetroFormatter<'a> {
         if count == 0 {
             return Vec::new();
         }
-        let mut out: Vec<String> = self.last_fragments().into_iter().take(count).collect();
+        let mut out = Vec::with_capacity(count);
+        self.visit_fragments(|frag| {
+            out.push(frag.to_owned());
+            out.len() < count
+        });
         out.reverse();
         out
     }
@@ -89,15 +148,25 @@ impl<'a> RetroFormatter<'a> {
         if count == 0 {
             return Vec::new();
         }
-        let mut words = Vec::new();
-        'outer: for fragment in self.last_fragments() {
-            for word in word_rx().find_all(&fragment).into_iter().rev() {
-                words.insert(0, if strip { word.trim_end().to_owned() } else { word });
+        let mut words = Vec::with_capacity(count);
+        let mut frag_spans: Vec<(usize, usize)> = Vec::new();
+        self.visit_fragments(|fragment| {
+            frag_spans.clear();
+            let base = fragment.as_ptr() as usize;
+            for w in word_iter(fragment) {
+                let s = w.as_ptr() as usize - base;
+                frag_spans.push((s, s + w.len()));
+            }
+            for &(s, e) in frag_spans.iter().rev() {
+                let word = &fragment[s..e];
+                words.push(if strip { word.trim_end().to_owned() } else { word.to_owned() });
                 if words.len() == count {
-                    break 'outer;
+                    return false;
                 }
             }
-        }
+            true
+        });
+        words.reverse();
         words
     }
 
@@ -106,13 +175,37 @@ impl<'a> RetroFormatter<'a> {
         if size == 0 {
             return String::new();
         }
-        let mut text = String::new();
-        for fragment in self.last_fragments() {
-            text = fragment + &text;
-            if char_len(&text) >= size {
-                break;
-            }
+        let mut pieces: Vec<String> = Vec::new();
+        let mut total_chars = 0usize;
+        self.visit_fragments(|fragment| {
+            total_chars += char_len(fragment);
+            pieces.push(fragment.to_owned());
+            total_chars < size
+        });
+        if pieces.len() == 1 {
+            return take_last(&pieces[0], size);
+        }
+        let total_bytes: usize = pieces.iter().map(String::len).sum();
+        let mut text = String::with_capacity(total_bytes);
+        for p in pieces.iter().rev() {
+            text.push_str(p);
         }
         take_last(&text, size)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::regex::Regex;
+
+    #[test]
+    fn fragment_scanner_matches_regex() {
+        let rx = Regex::new(r"\s*[^\s]+\s*|^\s*$").unwrap();
+        for s in ["", "   ", "hello", " hello ", "hello world", "  a  b  c  ", "\t\nfoo\nbar\t", "café  naïve "] {
+            let mut fast = Vec::new();
+            for_each_fragment(s, |f| fast.push(f.to_owned()));
+            assert_eq!(fast, rx.find_all(s), "fragments of {s:?}");
+        }
     }
 }

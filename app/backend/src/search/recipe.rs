@@ -4,7 +4,6 @@
 //! A route the same as an earlier one but for which of a piece's outlines
 //! it uses (KAT/-Z, KAT/-S) is not a row of its own: the piece lists them.
 
-use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::{describe, parse_outline_query, QueryMode};
@@ -13,7 +12,7 @@ use super::phrase;
 use super::punctuation::canonical;
 use super::rank::{order, Preference};
 use super::route::{Limits, Part, Path, Reason, Resolved, Resolver, Retired};
-use crate::dictionary::DictionaryStack;
+use crate::dictionary::{DictionaryStack, FastBuildHasher, FastMap};
 use crate::formatting::Output;
 use crate::json::quote;
 use crate::stroke::Stroke;
@@ -205,7 +204,7 @@ fn translate_outline(index: &Arc<Index>, strokes: &[Stroke]) -> Option<String> {
             }
         }
     }
-    let translations = &translator.state().translations;
+    let translations = translator.state().translations();
     let all_matched = !translations.is_empty() && translations.iter().all(|t| t.english.is_some());
     let typed = canonical(&typed);
     (ok && all_matched && !typed.is_empty()).then_some(typed)
@@ -402,47 +401,66 @@ fn rows_of(index: &Index, resolved: Resolved, text: &str, preference: Preference
     }
     order(index, &mut paths, preference);
     let phrase = text.contains(' ');
-    let mut seen = HashSet::new();
-    let mut join_rows: HashMap<(usize, String), JoinSlot> = HashMap::new();
-    let mut case_rows: HashMap<String, CaseSlot> = HashMap::new();
+    let mut seen: FastMap<String, usize> = FastMap::with_hasher(FastBuildHasher);
+    let mut join_rows: FastMap<(usize, String), JoinSlot> = FastMap::with_hasher(FastBuildHasher);
+    let mut case_rows: FastMap<String, CaseSlot> = FastMap::with_hasher(FastBuildHasher);
     let mut rows: Vec<Row> = Vec::new();
     for path in &paths {
-        if !seen.insert(recipe_key(index, path)) {
+        let rk = recipe_key(index, path);
+        if let Some(&existing_row) = seen.get(&rk) {
+            if path.folded {
+                let mut at = 0usize;
+                let mut active_parts = rows[existing_row].parts.iter_mut().filter(|p| p.active);
+                for part in &path.parts {
+                    let steps = &path.steps[at..at + part.len];
+                    at += part.len;
+                    let Some(dst) = active_parts.next() else { break };
+                    if part.fold.is_some() && dst.kind == "folded" {
+                        let written = index.write(steps);
+                        if !dst.choices.contains(&written) {
+                            dst.choices.push(written);
+                            dst.sources.push(index.source_name(index.record(part.record)).to_owned());
+                        }
+                    }
+                }
+            }
             continue;
         }
         if let Some((kind, join_idx, left_idx, key)) = join_shape(index, path) {
             if let Some(slot) = join_rows.get_mut(&key) {
+                let target_row = slot.row;
                 match kind {
                     JoinKind::Retro => {
                         let retro_idx = if slot.has_forward { slot.left + 3 } else { slot.left + 2 };
                         let retro_part = part_at(index, path, join_idx);
                         if !slot.has_retro {
-                            rows[slot.row].parts[slot.left + 1].group = Some("join");
+                            rows[target_row].parts[slot.left + 1].group = Some("join");
                             let mut inactive = retro_part;
                             inactive.group = Some("join");
                             inactive.active = false;
-                            rows[slot.row].parts.insert(slot.left + 3, inactive);
+                            rows[target_row].parts.insert(slot.left + 3, inactive);
                             slot.has_retro = true;
                         } else {
-                            merge_choices(&mut rows[slot.row].parts[retro_idx], &retro_part);
+                            merge_choices(&mut rows[target_row].parts[retro_idx], &retro_part);
                         }
                     }
                     JoinKind::Forward => {
                         if !slot.has_forward {
                             let mut merged = row(index, path, phrase);
-                            let mut retro = rows[slot.row].parts[slot.left + 2].clone();
+                            let mut retro = rows[target_row].parts[slot.left + 2].clone();
                             retro.group = Some("join");
                             retro.active = false;
                             merged.parts[slot.left + 1].group = Some("join");
                             merged.parts.insert(slot.left + 3, retro);
-                            rows[slot.row] = merged;
+                            rows[target_row] = merged;
                             slot.has_forward = true;
                         } else {
                             let fwd = part_at(index, path, join_idx);
-                            merge_choices(&mut rows[slot.row].parts[slot.left + 1], &fwd);
+                            merge_choices(&mut rows[target_row].parts[slot.left + 1], &fwd);
                         }
                     }
                 }
+                seen.insert(rk, target_row);
                 continue;
             }
             if rows.len() >= MAX_ROWS {
@@ -450,6 +468,7 @@ fn rows_of(index: &Index, resolved: Resolved, text: &str, preference: Preference
             }
             let row_idx = rows.len();
             rows.push(row(index, path, phrase));
+            seen.insert(rk, row_idx);
             join_rows.insert(
                 key,
                 JoinSlot { row: row_idx, left: left_idx, has_forward: kind == JoinKind::Forward, has_retro: kind == JoinKind::Retro },
@@ -461,7 +480,8 @@ fn rows_of(index: &Index, resolved: Resolved, text: &str, preference: Preference
         // each command here is new.
         if let Some((side, key)) = case_shape(index, path) {
             if let Some(slot) = case_rows.get_mut(&key) {
-                let r = &mut rows[slot.row];
+                let target_row = slot.row;
+                let r = &mut rows[target_row];
                 let at = if side == CaseSide::Lead { 0 } else { path.parts.len() - 1 };
                 let mut alt = part_at(index, path, at);
                 alt.active = false;
@@ -482,20 +502,25 @@ fn rows_of(index: &Index, resolved: Resolved, text: &str, preference: Preference
                         p.group = Some("case");
                     }
                 }
+                seen.insert(rk, target_row);
                 continue;
             }
             if rows.len() >= MAX_ROWS {
                 continue;
             }
+            let row_idx = rows.len();
             let lead = usize::from(side == CaseSide::Lead);
-            case_rows.insert(key, CaseSlot { row: rows.len(), leads: lead, retro: lead == 0 });
+            case_rows.insert(key, CaseSlot { row: row_idx, leads: lead, retro: lead == 0 });
             rows.push(row(index, path, phrase));
+            seen.insert(rk, row_idx);
             continue;
         }
         if rows.len() >= MAX_ROWS {
             continue;
         }
+        let row_idx = rows.len();
         rows.push(row(index, path, phrase));
+        seen.insert(rk, row_idx);
     }
     Lookup { rows, reason: resolved.reason, limited: resolved.limited }
 }

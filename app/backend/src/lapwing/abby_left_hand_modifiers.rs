@@ -13,8 +13,15 @@ pub(crate) struct Tables {
     cancel: Stroke,
     /// First strokes. The index is the modifier bits: ctrl 1, alt 2, shift 4, super 8.
     modifiers: Vec<Stroke>,
+    /// 64-bit bloom mask over `modifiers` (8 bytes) for 1-cycle fast miss.
+    mod_bloom: u64,
     /// Second strokes.
     keys: Vec<(Stroke, String)>,
+}
+
+#[inline]
+fn mod_bloom_bit(s: Stroke) -> u64 {
+    1u64 << (((s.bits() as u64).wrapping_mul(0x517c_c1b7_2722_0a95) >> 58) & 63)
 }
 
 pub(crate) fn read(v: &Value) -> Result<Tables, String> {
@@ -31,8 +38,9 @@ pub(crate) fn read(v: &Value) -> Result<Tables, String> {
     };
     let cancel = stroke("cancel", raw_cancel)?;
     let modifiers: Vec<Stroke> = raw_modifiers.iter().map(|m| stroke("modifiers", m)).collect::<Result<_, _>>()?;
+    let mod_bloom = modifiers.iter().fold(0u64, |acc, &s| acc | mod_bloom_bit(s));
     let keys: Vec<(Stroke, String)> = raw_keys.into_iter().map(|(k, v)| Ok((stroke("keys", &k)?, v))).collect::<Result<_, String>>()?;
-    Ok(Tables { cancel, modifiers, keys })
+    Ok(Tables { cancel, modifiers, mod_bloom, keys })
 }
 
 pub(crate) fn lookup_in(t: &Tables, outline: &[Stroke]) -> Option<String> {
@@ -41,6 +49,9 @@ pub(crate) fn lookup_in(t: &Tables, outline: &[Stroke]) -> Option<String> {
         [first, second] => (*first, Some(*second)),
         _ => return None,
     };
+    if t.mod_bloom & mod_bloom_bit(first) == 0 {
+        return None;
+    }
     let mods = t.modifiers.iter().position(|&m| m == first)?;
     let Some(second) = second else { return Some("{#}".into()) };
     if second == t.cancel {

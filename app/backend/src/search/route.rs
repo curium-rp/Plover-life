@@ -7,16 +7,15 @@
 //! ([`crate::translation::Translator`]) over the index, orthography and
 //! retro commands included, and kept only if it writes the text.
 
-use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use super::index::{Index, Piece};
 use super::punctuation::{all_caps, canonical, capital_first, graphemes, is_letters, lower_first};
-use crate::dictionary::DictionaryStack;
+use crate::dictionary::{DictionaryStack, FastBuildHasher, FastMap, FastSet};
 use crate::formatting::Output;
 use crate::stroke::Stroke;
-use crate::translation::{Translator, SUFFIX_KEYS};
+use crate::translation::Translator;
 
 /// How far a search may go (FalcoType's `HELPER_LIMITS`, §8.6).
 #[derive(Clone, Copy, Debug)]
@@ -147,17 +146,36 @@ impl Route {
     }
 }
 
+const SUFFIX_FOLD_STROKES: [Stroke; 4] = [Stroke::SUFFIX_Z, Stroke::SUFFIX_D, Stroke::SUFFIX_S, Stroke::SUFFIX_G];
+
+/// Character byte boundaries `[0, ..., s.len()]` so char-index slices borrow
+/// `&s[b[i]..b[j]]` with zero heap allocations.
+fn char_bounds(s: &str) -> Vec<usize> {
+    let mut b: Vec<usize> = s.char_indices().map(|(i, _)| i).collect();
+    b.push(s.len());
+    b
+}
+
 /// One search over one text.
 pub struct Resolver<'a> {
     index: &'a Arc<Index>,
     limits: Limits,
     cancel: &'a dyn Fn() -> bool,
     goal: String,
-    played: HashMap<Vec<Stroke>, Rc<Played>>,
+    goal_lower: String,
+    /// Single reusable translator for `play()`, avoiding thousands of stack/Arc allocations.
+    translator: Translator,
+    play_out: Vec<Output>,
+    play_typed: String,
+    cached_leads: Vec<(Lead, u32)>,
+    cached_retro_cap: Option<u32>,
+    cached_attach: Vec<u32>,
+    cached_retro_join: Vec<u32>,
+    played: FastMap<Vec<Stroke>, Rc<Played>>,
     evaluations: usize,
     limited: bool,
     paths: Vec<Path>,
-    seen: HashSet<Vec<Stroke>>,
+    seen: FastSet<Vec<Stroke>>,
     routes: usize,
     /// Commands and shortcuts are looked up by their label too.
     labels: bool,
@@ -168,16 +186,32 @@ pub struct Resolver<'a> {
 
 impl<'a> Resolver<'a> {
     pub fn new(index: &'a Arc<Index>, limits: Limits, cancel: &'a dyn Fn() -> bool, text: &str) -> Resolver<'a> {
+        let goal = canonical(text);
+        let goal_lower = goal.to_lowercase();
+        let mut stack = DictionaryStack::new();
+        stack.push(index.dictionary());
+        let translator = Translator::new(stack, index.orthography.clone(), index.notation);
+        let cached_leads = compute_leads(index, &goal);
+        let cached_retro_cap = compute_retro_cap(index, &goal);
+        let (cached_attach, cached_retro_join) = compute_joins(index);
         Resolver {
             index,
             limits,
             cancel,
-            goal: canonical(text),
-            played: HashMap::new(),
+            goal,
+            goal_lower,
+            translator,
+            play_out: Vec::new(),
+            play_typed: String::new(),
+            cached_leads,
+            cached_retro_cap,
+            cached_attach,
+            cached_retro_join,
+            played: FastMap::with_hasher(FastBuildHasher),
             evaluations: 0,
             limited: false,
             paths: Vec::new(),
-            seen: HashSet::new(),
+            seen: FastSet::with_hasher(FastBuildHasher),
             routes: 0,
             labels: true,
             direct_only: false,
@@ -236,25 +270,31 @@ impl<'a> Resolver<'a> {
             return Ok(Resolved { paths: self.paths, limited, reason });
         }
         // A number is written with its own glued digits (#S-T/#HEUL for 1984).
-        if goal.chars().all(|c| c.is_ascii_digit()) && self.paths.is_empty() {
+        let has_writable = |r: &Resolver| r.paths.iter().any(|p| !p.labelled);
+        if goal.chars().all(|c| c.is_ascii_digit()) && !has_writable(&self) {
             self.spell()?;
         }
-        let worded = |r: &Resolver| r.paths.iter().any(|p| !p.spelled);
+        let worded = |r: &Resolver| r.paths.iter().any(|p| !p.spelled && !p.labelled);
         if !worded(&self) && !goal.contains(' ') && !self.symbols_only() {
-            let base = if capital_first(&goal) && !all_caps(&goal) { lower_first(&goal) } else { goal.clone() };
-            let word: Vec<char> = base.to_lowercase().chars().collect();
-            self.stem_and_ending(&word)?;
+            let word = self.goal_lower.clone();
+            let bounds = char_bounds(&word);
+            // Try both stem+ending and prefix+word before checking worded(),
+            // so a weak 1-letter suffix never hides a valid prefix+word route.
+            self.stem_and_ending(&word, &bounds)?;
+            self.prefix_and_word(&word, &bounds)?;
             if !worded(&self) {
-                self.prefix_and_word(&word)?;
+                self.chain(&word, &bounds, false)?;
             }
             if !worded(&self) {
-                self.chain(&word)?;
+                let goal_bounds = char_bounds(&goal);
+                self.joins(&goal, &goal_bounds)?;
             }
+            // Fallback: a joined word followed by endings (bed + SP + stave + {^s}).
             if !worded(&self) {
-                self.joins(&word)?;
+                self.chain(&word, &bounds, true)?;
             }
         }
-        if self.paths.is_empty() && !goal.contains(' ') {
+        if !has_writable(&self) && !goal.contains(' ') {
             self.spell()?;
         }
         self.drop_beaten_phrasing();
@@ -291,31 +331,44 @@ impl<'a> Resolver<'a> {
             return Ok(None);
         }
         self.evaluations += 1;
-        let mut stack = DictionaryStack::new();
-        stack.push(self.index.dictionary());
-        let mut translator = Translator::new(stack, self.index.orthography.clone(), self.index.notation);
-        translator.set_min_undo_length(steps.len() + 1);
-        let mut typed = String::new();
+        self.translator.clear_state();
+        self.translator.formatter.set_last_output_spaces_after(false);
+        self.translator.set_min_undo_length(steps.len() + 1);
+        self.play_typed.clear();
         let mut ok = true;
         let mut texts = Vec::with_capacity(steps.len());
         for &stroke in steps {
-            for output in translator.translate(stroke) {
+            self.translator.translate_as_into(0, stroke, &mut self.play_out);
+            for output in self.play_out.drain(..) {
                 match output {
                     Output::Backspaces(n) => {
                         for _ in 0..n {
-                            typed.pop();
+                            self.play_typed.pop();
                         }
                     }
-                    Output::Text(text) => typed.push_str(&text),
+                    Output::Text(text) => self.play_typed.push_str(&text),
                     Output::Combo(_) | Output::Command(_) => ok = false,
                 }
             }
-            texts.push(canonical(&typed));
+            texts.push(canonical(&self.play_typed));
         }
-        let translations = &translator.state().translations;
+        let translations = self.translator.state().translations();
         let attach_next = translations.last().and_then(|t| t.formatting.last()).is_some_and(|a| a.data().next_attach);
-        let flat: Vec<Stroke> = translations.iter().flat_map(|t| t.strokes.iter().copied()).collect();
-        let bounds = (flat == steps).then(|| translations.iter().map(|t| t.strokes.len()).collect());
+        let matches_steps = {
+            let mut idx = 0usize;
+            let mut same = true;
+            'cmp: for t in translations {
+                for &s in t.strokes.as_slice() {
+                    if steps.get(idx) != Some(&s) {
+                        same = false;
+                        break 'cmp;
+                    }
+                    idx += 1;
+                }
+            }
+            same && idx == steps.len()
+        };
+        let bounds = matches_steps.then(|| translations.iter().map(|t| t.strokes.len()).collect());
         let played = Rc::new(Played { ok, texts, attach_next, bounds });
         self.played.insert(steps.to_vec(), played.clone());
         Ok(Some(played))
@@ -343,10 +396,58 @@ impl<'a> Resolver<'a> {
                 return Ok(false);
             }
             // The translator reads the strokes as other entries: not this route.
-            let retro = route.parts.iter().any(|p| self.index.record(p.record).effect.retro_join() || self.index.record(p.record).effect.retro_cap());
-            let lens: Vec<usize> = route.parts.iter().map(|p| p.len).collect();
-            if !retro && played.bounds.as_ref().is_some_and(|b| *b != lens) {
-                return Ok(false);
+            let retro = route.parts.iter().any(|p| {
+                let e = self.index.record(p.record).effect;
+                e.retro_join() || e.retro_cap()
+            });
+            if !retro && let Some(b) = played.bounds.as_ref() {
+                if b.len() != route.parts.len() || b.iter().zip(&route.parts).any(|(&bl, p)| bl != p.len) {
+                    return Ok(false);
+                }
+            }
+            // Guards for multi-piece built routes (FalcoType's `letter_root` and `mixed_join`).
+            if route.parts.len() > 1 {
+                let mut letter_parts = 0usize;
+                let mut has_lone_letter_root = false;
+                let mut worded_parts = 0usize;
+                let mut has_join_cmd = false;
+                let mut has_inner_case = false;
+                let nparts = route.parts.len();
+                for (pi, part) in route.parts.iter().enumerate() {
+                    let r = self.index.record(part.record);
+                    match r.piece {
+                        Piece::Command => {
+                            let e = r.effect;
+                            if (e.attach() && !e.cap() && !e.upper()) || e.retro_join() {
+                                has_join_cmd = true;
+                            }
+                            let is_fwd_case = e.cap() || e.upper() || e.lower();
+                            if is_fwd_case && pi != 0 {
+                                has_inner_case = true;
+                            }
+                            if e.retro_cap() && pi + 1 != nparts {
+                                has_inner_case = true;
+                            }
+                        }
+                        Piece::Other => {}
+                        _ => {
+                            worded_parts += 1;
+                            let t = self.index.text(r).trim();
+                            if t.chars().any(char::is_alphabetic) {
+                                letter_parts += 1;
+                                if r.piece == Piece::Root && part.fold.is_none() && is_lone_letter(t) {
+                                    has_lone_letter_root = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if letter_parts > 1 && has_lone_letter_root {
+                    return Ok(false);
+                }
+                if worded_parts > 1 && has_join_cmd && (has_inner_case || lead == Some(Lead::Lower)) {
+                    return Ok(false);
+                }
             }
             if self.routes >= self.limits.candidates {
                 self.limited = true;
@@ -362,20 +463,44 @@ impl<'a> Resolver<'a> {
 
     fn path(&self, route: &Route, lead: Option<Lead>, direct: bool) -> Path {
         let index = self.index;
-        let records: Vec<_> = route.parts.iter().map(|p| index.record(p.record)).collect();
-        let worded = records.iter().filter(|r| !matches!(r.piece, Piece::Command | Piece::Other)).count();
-        let folded = route.parts.iter().any(|p| p.fold.is_some());
+        let mut worded = 0usize;
+        let mut repair = false;
+        let mut spelled = false;
+        let mut has_join = false;
+        let mut phrasing = false;
+        let mut folded = false;
+        for part in &route.parts {
+            if part.fold.is_some() {
+                folded = true;
+            }
+            let r = index.record(part.record);
+            if !matches!(r.piece, Piece::Command | Piece::Other) {
+                worded += 1;
+            }
+            if r.effect.retro_cap() {
+                repair = true;
+            }
+            if r.piece == Piece::Spelled && index.text(r).chars().any(char::is_alphabetic) {
+                spelled = true;
+            }
+            if r.piece == Piece::Command && (r.effect.attach() || r.effect.retro_join()) && !r.effect.cap() {
+                has_join = true;
+            }
+            if index.is_phrasing(r) {
+                phrasing = true;
+            }
+        }
         Path {
             steps: route.steps.clone(),
             parts: route.parts.clone(),
             direct,
             lead,
-            repair: records.iter().any(|r| r.effect.retro_cap()),
-            spelled: records.iter().any(|r| r.piece == Piece::Spelled && index.text(r).chars().any(char::is_alphabetic)),
+            repair,
+            spelled,
             composed: worded > 1 || folded,
-            joined: worded > 1 && records.iter().any(|r| r.piece == Piece::Command && (r.effect.attach() || r.effect.retro_join()) && !r.effect.cap()),
+            joined: worded > 1 && has_join,
             folded,
-            phrasing: records.iter().any(|r| index.is_phrasing(r)),
+            phrasing,
             labelled: false,
             keys: route.steps.iter().map(|s| s.bits().count_ones() as u16).sum(),
         }
@@ -385,71 +510,28 @@ impl<'a> Resolver<'a> {
 
     /// Lists the entries for the text. Returns the ones off only by case.
     fn entries(&mut self) -> Result<Vec<u32>, Retired> {
-        let goal = self.goal.clone();
-        let letters = is_letters(&goal);
+        let letters = is_letters(&self.goal);
         let mut awaiting = Vec::new();
-        for &id in self.index.lexeme(&goal) {
+        let ids: Vec<u32> = self.index.lexeme(&self.goal).to_vec();
+        for id in ids {
             let record = self.index.record(id);
             if record.piece == Piece::Other {
                 continue;
             }
             // A plain word's own outlines write plain text in a case one
             // command away: never `{^it}`, `{&i}` or "IT" for "It".
-            if letters && (record.piece != Piece::Root || !case_near(self.index.text(record), &goal)) {
+            if letters && (record.piece != Piece::Root || !case_near(self.index.text(record), &self.goal)) {
                 continue;
             }
             let route = Route::default().then(self.index, id);
             if !self.accept(&route, None, true)? {
-                let near = self.played.get(&route.steps).is_some_and(|p| p.ok && p.text().to_lowercase() == goal.to_lowercase());
+                let near = self.played.get(&route.steps).is_some_and(|p| p.ok && p.text().to_lowercase() == self.goal_lower);
                 if near {
                     awaiting.push(id);
                 }
             }
         }
         Ok(awaiting)
-    }
-
-    /// The case commands a word may take, one per effect: the lesson's when it
-    /// taught one, else the fewest keys. Emily's symbol strokes are left out.
-    fn leads(&self) -> Vec<(Lead, u32)> {
-        let goal = &self.goal;
-        let wanted: &[Lead] = if all_caps(goal) {
-            &[Lead::Upper]
-        } else if capital_first(goal) {
-            &[Lead::CapAttach, Lead::Cap]
-        } else if goal.chars().next().is_some_and(char::is_lowercase) {
-            &[Lead::Lower]
-        } else {
-            &[]
-        };
-        let index = self.index;
-        wanted
-            .iter()
-            .filter_map(|&lead| {
-                let fits = |id: &&u32| {
-                    let r = index.record(**id);
-                    let e = r.effect;
-                    !e.newline() && !e.retro_cap() && !e.retro_join() && !index.is_symbols(r) && match lead {
-                        Lead::CapAttach => e.cap() && e.attach(),
-                        Lead::Cap => e.cap() && !e.attach(),
-                        Lead::Upper => e.upper(),
-                        Lead::Lower => e.lower() && !e.cap() && !e.upper(),
-                    }
-                };
-                let mut found = index.commands.iter().filter(fits);
-                let first = found.clone().next().copied();
-                let taught = found.find(|id| taught(index, &index.record(**id).outline)).copied();
-                taught.or(first).map(|id| (lead, id))
-            })
-            .collect()
-    }
-
-    /// The retro capital, after the word (`{*-|}`).
-    fn retro_cap(&self) -> Option<u32> {
-        let index = self.index;
-        (capital_first(&self.goal) && !all_caps(&self.goal))
-            .then(|| index.commands.iter().copied().find(|&id| index.record(id).effect.retro_cap() && index.record(id).outline.len() == 1 && !index.is_symbols(index.record(id))))
-            .flatten()
     }
 
     /// The route as it is, else with a case command in front or a retro one
@@ -459,19 +541,21 @@ impl<'a> Resolver<'a> {
             if self.accept(route, None, false)? {
                 return Ok(true);
             }
-            let near = self.played.get(&route.steps).is_some_and(|p| p.ok && p.text().to_lowercase() == self.goal.to_lowercase());
+            let near = self.played.get(&route.steps).is_some_and(|p| p.ok && p.text().to_lowercase() == self.goal_lower);
             if !near {
                 return Ok(false);
             }
         }
         let mut found = false;
-        for (lead, id) in self.leads() {
+        let leads_len = self.cached_leads.len();
+        for idx in 0..leads_len {
+            let (lead, id) = self.cached_leads[idx];
             let mut led = Route::default().then(self.index, id);
             led.steps.extend_from_slice(&route.steps);
             led.parts.extend_from_slice(&route.parts);
             found |= self.accept(&led, Some(lead), false)?;
         }
-        if let Some(id) = self.retro_cap() {
+        if let Some(id) = self.cached_retro_cap {
             found |= self.accept(&route.then(self.index, id), None, false)?;
         }
         Ok(found)
@@ -479,19 +563,67 @@ impl<'a> Resolver<'a> {
 
     // ---------- built routes ----------
 
-    /// Records for `text` that stand alone as a word: plain letters, any case.
+    /// Records for `text` that stand alone as a word: plain letters/digits,
+    /// lowercase entries first so proper nouns never crowd out plain roots.
     fn roots(&self, text: &str) -> Vec<u32> {
         let index = self.index;
-        index
-            .lexeme(text)
-            .iter()
-            .copied()
-            .filter(|&id| {
-                let r = index.record(id);
-                r.piece == Piece::Root && index.text(r).chars().all(char::is_alphanumeric) && !index.is_symbols(r)
-            })
-            .take(self.limits.alternatives)
-            .collect()
+        let limit = self.limits.alternatives;
+        let mut lower = Vec::with_capacity(limit);
+        let mut other = Vec::new();
+        for &id in index.lexeme(text) {
+            let r = index.record(id);
+            if r.piece != Piece::Root || index.is_symbols(r) {
+                continue;
+            }
+            let t = index.text(r);
+            if !t.chars().all(char::is_alphanumeric) {
+                continue;
+            }
+            if t.chars().all(|c| !c.is_uppercase()) {
+                lower.push(id);
+                if lower.len() >= limit {
+                    return lower;
+                }
+            } else if other.len() < limit {
+                other.push(id);
+            }
+        }
+        lower.extend(other.into_iter().take(limit - lower.len()));
+        lower
+    }
+
+    /// Standalone alphabetic roots matching `part` in the target's case for
+    /// `joins()`: rejects proper nouns inside lowercase targets and lone-letter roots.
+    fn join_words(&self, part: &str, first: bool, goal_all_caps: bool) -> Vec<u32> {
+        let index = self.index;
+        let first_cap = first && capital_first(part) && !all_caps(part);
+        let lower_part = if first_cap {
+            Some(lower_first(part))
+        } else if goal_all_caps {
+            Some(part.to_lowercase())
+        } else {
+            None
+        };
+        let mut out = Vec::with_capacity(2);
+        for &id in index.lexeme(part) {
+            let r = index.record(id);
+            if r.piece != Piece::Root || index.is_symbols(r) {
+                continue;
+            }
+            let t = index.text(r);
+            if t.is_empty() || !t.chars().all(char::is_alphabetic) || is_lone_letter(t) {
+                continue;
+            }
+            let case_ok = t == part || lower_part.as_deref() == Some(t);
+            if !case_ok {
+                continue;
+            }
+            out.push(id);
+            if out.len() >= 2 {
+                break;
+            }
+        }
+        out
     }
 
     fn pieces(&self, text: &str, piece: Piece) -> Vec<u32> {
@@ -505,8 +637,7 @@ impl<'a> Resolver<'a> {
         let suffix = &self.index.record(ending).outline;
         let last = *root.steps.last()?;
         let [key] = **suffix else { return None };
-        let single = SUFFIX_KEYS.iter().find(|k| key == Stroke::from_keys([**k]))?;
-        if last.contains(single) {
+        if !SUFFIX_FOLD_STROKES.contains(&key) || (last.bits() & key.bits() != 0) {
             return None;
         }
         let mut route = root.clone();
@@ -515,29 +646,56 @@ impl<'a> Resolver<'a> {
         Some(route)
     }
 
-    /// Stem + ending at the longest root the dictionary has: the word's own
-    /// letters first (teas + el), then a respelled root (make + ing, city +
-    /// s). The first split that writes the word is the only one.
-    fn stem_and_ending(&mut self, word: &[char]) -> Result<(), Retired> {
-        for split in (1..word.len()).rev() {
-            let ending: String = word[split..].iter().collect();
-            let suffixes = self.pieces(&ending, Piece::Suffix);
+    /// Stem + ending at the longest root the dictionary has, in FalcoType's
+    /// 3-tier order:
+    /// 0. The word's own letters, joined as the orthography rules spell it.
+    /// 1. A respelled root (`mak + ing` -> `make + {^ing}`, `hop + ed` -> `hope + {^ed}`).
+    /// 2. Own letters where the rules spell otherwise and only the word list wins.
+    fn stem_and_ending(&mut self, word: &str, bounds: &[usize]) -> Result<(), Retired> {
+        let n = bounds.len() - 1;
+        let mut seen_roots: FastSet<u32> = FastSet::with_hasher(FastBuildHasher);
+        let mut pairs: Vec<(u32, u32, u8)> = Vec::new();
+        for split in (1..n).rev() {
+            let ending = &word[bounds[split]..];
+            let suffixes = self.pieces(ending, Piece::Suffix);
             if suffixes.is_empty() {
                 continue;
             }
-            let stem: String = word[..split].iter().collect();
+            let stem = &word[..bounds[split]];
+            seen_roots.clear();
+            pairs.clear();
+            for variant in stem_variants(stem) {
+                let is_respelled = variant != stem;
+                for root in self.roots(&variant) {
+                    if !seen_roots.insert(root) {
+                        continue;
+                    }
+                    let root_text = self.index.text(self.index.record(root)).to_lowercase();
+                    for &suffix in &suffixes {
+                        let suf_text = self.index.text(self.index.record(suffix)).to_lowercase();
+                        let spellings = self.index.orthography.rule_spellings(&root_text, &suf_text);
+                        let ruled = spellings.is_empty() || spellings.iter().any(|s| s.eq_ignore_ascii_case(word));
+                        let tier = if !ruled {
+                            2
+                        } else if is_respelled {
+                            1
+                        } else {
+                            0
+                        };
+                        pairs.push((root, suffix, tier));
+                    }
+                }
+            }
             let mut found = false;
-            for own in [true, false] {
-                let variants: Vec<String> = stem_variants(&stem).into_iter().filter(|v| (*v == stem) == own).collect();
-                for variant in variants {
-                    for root in self.roots(&variant) {
-                        let base = Route::default().then(self.index, root);
-                        for &suffix in &suffixes {
-                            found |= self.cased(&base.then(self.index, suffix), false)?;
-                            if let Some(folded) = self.fold(&base, suffix) {
-                                found |= self.cased(&folded, false)?;
-                            }
-                        }
+            for tier in 0u8..=2 {
+                for &(root, suffix, t) in &pairs {
+                    if t != tier {
+                        continue;
+                    }
+                    let base = Route::default().then(self.index, root);
+                    found |= self.cased(&base.then(self.index, suffix), false)?;
+                    if let Some(folded) = self.fold(&base, suffix) {
+                        found |= self.cased(&folded, false)?;
                     }
                 }
                 if found {
@@ -549,15 +707,16 @@ impl<'a> Resolver<'a> {
     }
 
     /// A prefix entry then a whole word: `{re^}` + assess.
-    fn prefix_and_word(&mut self, word: &[char]) -> Result<(), Retired> {
-        for split in 1..word.len() {
-            let start: String = word[..split].iter().collect();
-            let prefixes = self.pieces(&start, Piece::Prefix);
+    fn prefix_and_word(&mut self, word: &str, bounds: &[usize]) -> Result<(), Retired> {
+        let n = bounds.len() - 1;
+        for split in 1..n {
+            let start = &word[..bounds[split]];
+            let prefixes = self.pieces(start, Piece::Prefix);
             if prefixes.is_empty() {
                 continue;
             }
-            let rest: String = word[split..].iter().collect();
-            let roots = self.roots(&rest);
+            let rest = &word[bounds[split]..];
+            let roots = self.roots(rest);
             for &prefix in &prefixes {
                 let base = Route::default().then(self.index, prefix);
                 for &root in &roots {
@@ -568,15 +727,18 @@ impl<'a> Resolver<'a> {
         Ok(())
     }
 
-    /// Prefixes, one whole word, then any endings: un + help + ful + ness.
-    /// Scanned left to right, keeping the fewest-stroke few partial routes at
-    /// each letter; the translator writes every step, so a spelling change
-    /// (happy + ness) is checked.
-    fn chain(&mut self, word: &[char]) -> Result<(), Retired> {
+    /// Prefixes, one whole word, then any endings (including folded endings):
+    /// `un + help + ful + ness`, `draughts + man + ship`.
+    /// When `allow_join` is true (fallback after `joins()`), also allows a
+    /// joined whole word followed by endings (`bed + SP + stave + {^s}`).
+    fn chain(&mut self, word: &str, bounds: &[usize], allow_join: bool) -> Result<(), Retired> {
         #[derive(Clone)]
         struct State {
             route: Route,
             rooted: bool,
+            foldable: bool,
+            joinable: bool,
+            open: bool,
             pieces: usize,
             respelled: usize,
             same: usize,
@@ -585,18 +747,31 @@ impl<'a> Resolver<'a> {
             text: String,
         }
         const KEEP: usize = 3;
-        let n = word.len();
+        let n = bounds.len() - 1;
+        let word_chars: Vec<char> = word.chars().collect();
         let budget = (self.evaluations + 512).min(self.limits.evaluations);
         let mut states: Vec<Vec<State>> = vec![Vec::new(); n + 1];
-        states[0].push(State { route: Route::default(), rooted: false, pieces: 0, respelled: 0, same: 0, off: 0, cased: false, text: String::new() });
+        states[0].push(State {
+            route: Route::default(),
+            rooted: false,
+            foldable: false,
+            joinable: false,
+            open: false,
+            pieces: 0,
+            respelled: 0,
+            same: 0,
+            off: 0,
+            cased: false,
+            text: String::new(),
+        });
         let mut finished: Vec<State> = Vec::new();
         let add = |states: &mut Vec<Vec<State>>, at: usize, state: State| {
             let rows = &mut states[at];
-            let rank = |r: &State| (r.same < at, r.route.steps.len(), r.off, r.cased);
+            let rank = |r: &State| (r.same < at, r.cased, r.off, r.route.steps.len());
             if rows.iter().any(|r| r.route.steps == state.route.steps) {
                 return;
             }
-            if let Some(existing) = rows.iter_mut().find(|r| r.rooted == state.rooted && r.text == state.text) {
+            if let Some(existing) = rows.iter_mut().find(|r| r.rooted == state.rooted && r.open == state.open && r.text == state.text) {
                 if rank(&state) < rank(existing) {
                     *existing = state;
                 } else {
@@ -610,26 +785,66 @@ impl<'a> Resolver<'a> {
             rows.extend(exact.into_iter().take(KEEP));
             rows.extend(off.into_iter().take(2));
         };
+        let attach_cmds = self.cached_attach.clone();
+        let retro_cmds = self.cached_retro_join.clone();
         'scan: for at in 0..n {
-            let current = states[at].clone();
+            let current = std::mem::take(&mut states[at]);
             for state in current {
                 for len in 1..=(n - at).min(12) {
                     if self.evaluations >= budget {
                         break 'scan;
                     }
-                    let part: String = word[at..at + len].iter().collect();
-                    let mut next: Vec<(u32, bool, usize)> = Vec::new(); // record, is root, respelled
+                    let part = &word[bounds[at]..bounds[at + len]];
+                    // (route, is_root, foldable, joinable, open, extra_pieces, respelled)
+                    let mut next: Vec<(Route, bool, bool, bool, bool, usize, usize)> = Vec::new();
                     if state.rooted {
-                        next.extend(self.pieces(&part, Piece::Suffix).into_iter().take(4).map(|id| (id, false, 0)));
+                        for id in self.pieces(part, Piece::Suffix).into_iter().take(4) {
+                            next.push((state.route.then(self.index, id), false, true, false, false, 1, 0));
+                            if state.foldable
+                                && let Some(folded) = self.fold(&state.route, id)
+                            {
+                                next.push((folded, false, true, false, false, 1, 0));
+                            }
+                        }
+                        if allow_join && state.joinable {
+                            let mut added_joins = 0usize;
+                            for id in self.roots(part).into_iter().take(2) {
+                                let r = self.index.record(id);
+                                if !self.index.text(r).chars().all(char::is_alphabetic) {
+                                    continue;
+                                }
+                                for &join in &attach_cmds {
+                                    if added_joins >= 4 {
+                                        break;
+                                    }
+                                    next.push((state.route.then(self.index, join).then(self.index, id), true, true, false, true, 2, 0));
+                                    added_joins += 1;
+                                }
+                                for &join in &retro_cmds {
+                                    if added_joins >= 4 {
+                                        break;
+                                    }
+                                    next.push((state.route.then(self.index, id).then(self.index, join), true, false, false, true, 2, 0));
+                                    added_joins += 1;
+                                }
+                            }
+                        }
                     } else {
-                        for variant in stem_variants(&part) {
+                        // Prefixes match exact letters (they never respell).
+                        for id in self.pieces(part, Piece::Prefix).into_iter().take(2) {
+                            next.push((state.route.then(self.index, id), false, false, false, false, 1, 0));
+                        }
+                        // Roots check stem variants, capped per variant.
+                        for variant in stem_variants(part) {
                             let respelled = usize::from(variant != part);
-                            next.extend(self.pieces(&variant, Piece::Prefix).into_iter().take(2).map(|id| (id, false, respelled)));
-                            next.extend(self.roots(&variant).into_iter().take(2).map(|id| (id, true, respelled)));
+                            for id in self.roots(&variant).into_iter().take(2) {
+                                let r = self.index.record(id);
+                                let joinable = respelled == 0 && self.index.text(r).chars().all(char::is_alphabetic);
+                                next.push((state.route.then(self.index, id), true, true, joinable, false, 1, respelled));
+                            }
                         }
                     }
-                    for (id, root, respelled) in next {
-                        let route = state.route.then(self.index, id);
+                    for (route, root, foldable, joinable, open, extra_pieces, respelled) in next {
                         if route.steps.len() > self.limits.steps {
                             continue;
                         }
@@ -638,26 +853,46 @@ impl<'a> Resolver<'a> {
                             continue;
                         }
                         let lower = played.text().to_lowercase();
-                        let out: Vec<char> = lower.chars().collect();
-                        let same = out.iter().zip(word).take_while(|(a, b)| a == b).count();
-                        if out.len() - same > 2 {
+                        // A joined word stands in the target's letters as itself:
+                        // no ending after it may respell it (bed + SP + stave + {^s} ok,
+                        // cyan + SP + ochre + {^oic} -> "cyanochroic" rejected).
+                        if state.open && !lower.starts_with(&state.text) {
+                            continue;
+                        }
+                        let out_len = lower.chars().count();
+                        let same = lower.chars().zip(&word_chars).take_while(|&(a, &b)| a == b).count();
+                        if out_len - same > 2 {
                             continue;
                         }
                         let rooted = state.rooted || root;
                         let cased = played.text() != lower;
-                        let next = State { route, rooted, pieces: state.pieces + 1, respelled: state.respelled + respelled, same, off: out.len() - same, cased, text: lower };
-                        if same == n && out.len() == n && rooted {
-                            finished.push(next);
+                        let next_state = State {
+                            route,
+                            rooted,
+                            foldable,
+                            joinable,
+                            open,
+                            pieces: state.pieces + extra_pieces,
+                            respelled: state.respelled + respelled,
+                            same,
+                            off: out_len - same,
+                            cased,
+                            text: lower,
+                        };
+                        if same == n && out_len == n && rooted && !open {
+                            finished.push(next_state);
                             continue;
                         }
-                        for to in [same, out.len()] {
+                        for to in [same, out_len] {
                             if to > at && to < n {
-                                add(&mut states, to, next.clone());
+                                add(&mut states, to, next_state.clone());
                             }
                         }
                         // An ending may take the last letter back: out + rage + {^ed}.
-                        if rooted && next.off == 0 && same > at + 1 {
-                            add(&mut states, same - 1, next.clone());
+                        if rooted && !open && next_state.off == 0 && same > at + 1 {
+                            let mut back_state = next_state;
+                            back_state.joinable = false;
+                            add(&mut states, same - 1, back_state);
                         }
                     }
                 }
@@ -685,41 +920,38 @@ impl<'a> Resolver<'a> {
     /// Two whole words joined with no space: a forward join command between
     /// them (`{^}`, `{^^}`), and any retroactive one after (`{*!}`). Both
     /// routes are verified here so `recipe.rs` can fold them into one card.
-    fn joins(&mut self, word: &[char]) -> Result<(), Retired> {
-        let index = self.index;
-        let usable = |id: &&u32| !index.is_symbols(index.record(**id)) && index.record(**id).outline.len() == 1;
-        let attach: Vec<u32> = index
-            .commands
-            .iter()
-            .filter(usable)
-            .filter(|&&id| {
-                let e = index.record(id).effect;
-                e.attach() && !e.cap() && !e.upper() && !e.newline()
-            })
-            .take(2)
-            .copied()
-            .collect();
-        let retro: Vec<u32> = index.commands.iter().filter(usable).filter(|&&id| index.record(id).effect.retro_join()).take(2).copied().collect();
-        if attach.is_empty() && retro.is_empty() {
+    fn joins(&mut self, goal: &str, bounds: &[usize]) -> Result<(), Retired> {
+        if self.cached_attach.is_empty() && self.cached_retro_join.is_empty() {
             return Ok(());
         }
+        let n = bounds.len() - 1;
+        let goal_all_caps = all_caps(goal);
+        let attach = self.cached_attach.clone();
+        let retro = self.cached_retro_join.clone();
         let budget = (self.evaluations + 256).min(self.limits.evaluations);
-        for split in 1..word.len() {
+        for split in 1..n {
             if self.evaluations >= budget {
                 self.limited = true;
                 break;
             }
-            let left: String = word[..split].iter().collect();
-            let right: String = word[split..].iter().collect();
-            let (lefts, rights) = (self.roots(&left), self.roots(&right));
-            for &a in lefts.iter().take(2) {
-                for &b in rights.iter().take(2) {
-                    let first = Route::default().then(index, a);
+            let left = &goal[..bounds[split]];
+            let right = &goal[bounds[split]..];
+            let lefts = self.join_words(left, true, goal_all_caps);
+            if lefts.is_empty() {
+                continue;
+            }
+            let rights = self.join_words(right, false, goal_all_caps);
+            if rights.is_empty() {
+                continue;
+            }
+            for &a in &lefts {
+                for &b in &rights {
+                    let first = Route::default().then(self.index, a);
                     for &join in &attach {
-                        self.cased(&first.then(index, join).then(index, b), false)?;
+                        self.cased(&first.then(self.index, join).then(self.index, b), false)?;
                     }
                     for &join in &retro {
-                        self.cased(&first.then(index, b).then(index, join), false)?;
+                        self.cased(&first.then(self.index, b).then(self.index, join), false)?;
                     }
                 }
             }
@@ -746,8 +978,8 @@ impl<'a> Resolver<'a> {
     }
 
     fn spell_text(&mut self, text: &str, cased: Option<()>) -> Result<bool, Retired> {
-        let chars: Vec<char> = text.chars().collect();
-        let n = chars.len();
+        let bounds = char_bounds(text);
+        let n = bounds.len() - 1;
         let index = self.index;
         // A piece: glued letters or digits (open: anything may follow), or an
         // ending joined on the left ({^s}, {^'s}), after which a glued letter
@@ -755,10 +987,10 @@ impl<'a> Resolver<'a> {
         let mut pieces: Vec<Vec<(u32, usize, bool)>> = vec![Vec::new(); n];
         for (at, list) in pieces.iter_mut().enumerate() {
             for len in 1..=(n - at).min(4) {
-                let s: String = chars[at..at + len].iter().collect();
-                for &id in index.lexeme(&s) {
+                let s = &text[bounds[at]..bounds[at + len]];
+                for &id in index.lexeme(s) {
                     let r = index.record(id);
-                    if index.text(r) != s.as_str() {
+                    if index.text(r) != s {
                         continue;
                     }
                     match r.piece {
@@ -825,11 +1057,12 @@ impl<'a> Resolver<'a> {
             let (route, written) = (route.clone(), *written);
             let next = route.then(index, id);
             let Some(played) = self.play(&next.steps)? else { return Ok(false) };
-            let out: Vec<char> = played.text().chars().collect();
-            if !played.ok || out.len() <= written || !chars.starts_with(&out) {
+            let out_str = played.text();
+            let out_chars = out_str.chars().count();
+            if !played.ok || out_chars <= written || !text.starts_with(out_str) {
                 continue;
             }
-            if out.len() == n {
+            if out_chars == n {
                 let found = match cased {
                     None => self.accept(&next, None, false)?,
                     Some(()) => self.cased(&next, true)?,
@@ -839,8 +1072,8 @@ impl<'a> Resolver<'a> {
                 }
                 continue;
             }
-            let more = options(out.len(), open);
-            stack.push((next, out.len(), open, more));
+            let more = options(out_chars, open);
+            stack.push((next, out_chars, open, more));
         }
         Ok(false)
     }
@@ -856,11 +1089,88 @@ impl<'a> Resolver<'a> {
     /// same text is as short: TO beats STWRU for "to".
     fn drop_beaten_phrasing(&mut self) {
         let size = |p: &Path| (p.steps.len(), p.keys);
-        let best: Option<(usize, u16)> = self.paths.iter().filter(|p| p.direct && !p.phrasing).map(size).min();
+        let best: Option<(usize, u16)> = self.paths.iter().filter(|p| p.direct && !p.phrasing && !p.labelled).map(size).min();
         if let Some(best) = best {
             self.paths.retain(|p| !(p.direct && p.phrasing) || size(p) < best);
         }
     }
+}
+
+/// The case commands a word may take, one per effect: the lesson's when it
+/// taught one, else the fewest keys. Emily's symbol strokes are left out.
+fn compute_leads(index: &Index, goal: &str) -> Vec<(Lead, u32)> {
+    let wanted: &[Lead] = if all_caps(goal) {
+        &[Lead::Upper]
+    } else if capital_first(goal) {
+        &[Lead::CapAttach, Lead::Cap]
+    } else if goal.chars().next().is_some_and(char::is_lowercase) {
+        &[Lead::Lower]
+    } else {
+        &[]
+    };
+    wanted
+        .iter()
+        .filter_map(|&lead| {
+            let fits = |id: &&u32| {
+                let r = index.record(**id);
+                let e = r.effect;
+                !e.newline()
+                    && !e.retro_cap()
+                    && !e.retro_join()
+                    && !index.is_symbols(r)
+                    && match lead {
+                        Lead::CapAttach => e.cap() && e.attach(),
+                        Lead::Cap => e.cap() && !e.attach(),
+                        Lead::Upper => e.upper(),
+                        Lead::Lower => e.lower() && !e.cap() && !e.upper(),
+                    }
+            };
+            let mut found = index.commands.iter().filter(fits);
+            let first = found.clone().next().copied();
+            let taught_id = found.find(|id| taught(index, &index.record(**id).outline)).copied();
+            taught_id.or(first).map(|id| (lead, id))
+        })
+        .collect()
+}
+
+/// The retro capital, after the word (`{*-|}`).
+fn compute_retro_cap(index: &Index, goal: &str) -> Option<u32> {
+    (capital_first(goal) && !all_caps(goal))
+        .then(|| {
+            index
+                .commands
+                .iter()
+                .copied()
+                .find(|&id| index.record(id).effect.retro_cap() && index.record(id).outline.len() == 1 && !index.is_symbols(index.record(id)))
+        })
+        .flatten()
+}
+
+/// Forward (`{^}`, `{^^}`) and retro (`{*!}`) join commands.
+fn compute_joins(index: &Index) -> (Vec<u32>, Vec<u32>) {
+    let usable = |id: &&u32| !index.is_symbols(index.record(**id)) && index.record(**id).outline.len() == 1;
+    let attach: Vec<u32> = index
+        .commands
+        .iter()
+        .filter(usable)
+        .filter(|&&id| {
+            let e = index.record(id).effect;
+            e.attach() && !e.cap() && !e.upper() && !e.newline()
+        })
+        .take(2)
+        .copied()
+        .collect();
+    let retro: Vec<u32> = index.commands.iter().filter(usable).filter(|&&id| index.record(id).effect.retro_join()).take(2).copied().collect();
+    (attach, retro)
+}
+
+/// A standalone single-letter word other than "a", "A", or "I" (Plover's
+/// `PW*/SP-S` `"b"`): blocked from combining into multi-piece routes.
+#[inline]
+fn is_lone_letter(t: &str) -> bool {
+    let mut chars = t.chars();
+    let Some(c) = chars.next() else { return false };
+    chars.next().is_none() && c.is_alphabetic() && !matches!(c, 'a' | 'A' | 'I')
 }
 
 /// Whether an entry's text can be the word's own outline: the same, or one
@@ -881,31 +1191,48 @@ fn case_near(text: &str, goal: &str) -> bool {
 /// The roots a piece of a word may be before an ending respells it: make
 /// (mak + ing), city (citi + es, citie + s), box (boxe + s), stop (stopp + ing).
 fn stem_variants(part: &str) -> Vec<String> {
-    let mut out: Vec<String> = vec![part.to_owned(), format!("{part}e")];
+    let mut out: Vec<String> = Vec::with_capacity(7);
+    let mut push = |v: String| {
+        if !v.is_empty() && !out.contains(&v) {
+            out.push(v);
+        }
+    };
+    push(part.to_owned());
+    let mut with_e = String::with_capacity(part.len() + 1);
+    with_e.push_str(part);
+    with_e.push('e');
+    push(with_e);
     if let Some(s) = part.strip_suffix('i') {
-        out.push(format!("{s}y"));
+        push(format!("{s}y"));
     }
     if let Some(s) = part.strip_suffix("ie") {
-        out.push(format!("{s}y"));
+        push(format!("{s}y"));
     }
     if let Some(s) = part.strip_suffix('e') {
-        out.push(s.to_owned());
+        push(s.to_owned());
     }
-    let chars: Vec<char> = part.chars().collect();
-    if chars.len() > 1 && chars[chars.len() - 1] == chars[chars.len() - 2] {
-        out.push(chars[..chars.len() - 1].iter().collect());
+    let mut rev = part.char_indices().rev();
+    if let (Some((last_i, c1)), Some((_, c2))) = (rev.next(), rev.next())
+        && c1 == c2
+    {
+        push(part[..last_i].to_owned());
     }
     if let Some(s) = part.strip_suffix('y') {
-        out.push(format!("{s}ie"));
+        push(format!("{s}ie"));
     }
-    let mut seen = HashSet::new();
-    out.retain(|v| !v.is_empty() && seen.insert(v.clone()));
     out
 }
 
 /// Strokes Lapwing's lessons teach, which win ties between strokes that do
 /// the same (FalcoType's `lesson-outlines.js`). Plover has none.
 pub fn taught(index: &Index, outline: &[Stroke]) -> bool {
-    const TAUGHT: [&str; 9] = ["KW-PL", "KHR-PB", "#TPH-FPLT", "#TPH*FPLT", "KPA", "KPA*", "HRO*ER", "R*R", "-Z"];
-    index.lapwing && outline.len() == 1 && TAUGHT.iter().any(|t| Stroke::parse(t) == Some(outline[0]))
+    if !index.lapwing || outline.len() != 1 {
+        return false;
+    }
+    static TAUGHT: OnceLock<[Stroke; 9]> = OnceLock::new();
+    let strokes = TAUGHT.get_or_init(|| {
+        ["KW-PL", "KHR-PB", "#TPH-FPLT", "#TPH*FPLT", "KPA", "KPA*", "HRO*ER", "R*R", "-Z"]
+            .map(|t| Stroke::parse(t).unwrap())
+    });
+    strokes.contains(&outline[0])
 }

@@ -50,12 +50,21 @@ pub struct Engine {
     saved_state: State,
     /// Formatter's `last_output_spaces_after` saved alongside `saved_state`.
     saved_spaces_after: bool,
+    /// Reusable scratch buffer for `Translator::translate_as_into`.
+    scratch: Vec<Output>,
 }
 
 impl Engine {
     pub fn new(theory: Theory, dictionaries: DictionaryStack, orthography: Arc<Orthography>, config: EngineConfig) -> Engine {
         let translator = Translator::new(dictionaries, orthography, theory.notation());
-        let mut engine = Engine { theory, translator, running: true, saved_state: State::default(), saved_spaces_after: false };
+        let mut engine = Engine {
+            theory,
+            translator,
+            running: true,
+            saved_state: State::default(),
+            saved_spaces_after: false,
+            scratch: Vec::new(),
+        };
         engine.set_config(config);
         engine
     }
@@ -93,7 +102,7 @@ impl Engine {
     /// The newest translation in the history (what the last stroke wrote,
     /// or the stroke it joined).
     pub fn last_translation(&self) -> Option<&crate::translation::Translation> {
-        self.translator.state().translations.last()
+        self.translator.state().translations().last()
     }
 
     /// The strokes the last one took back if it was an undo, else `None`.
@@ -141,10 +150,12 @@ impl Engine {
 
     /// The same, for a stroke the caller numbers ([`undid`](Self::undid)).
     pub fn stroke_as(&mut self, id: u64, stroke: Stroke) -> Vec<Event> {
-        let mut events = Vec::new();
+        let mut buf = std::mem::take(&mut self.scratch);
+        self.translator.translate_as_into(id, stroke, &mut buf);
+        let mut events = Vec::with_capacity(buf.len());
         let mut suspended_with_unsent = false;
         let mut turned_off = false;
-        for output in self.translator.translate_as(id, stroke) {
+        for output in buf.drain(..) {
             match output {
                 Output::Command(command) => {
                     let was_running = self.running;
@@ -161,11 +172,12 @@ impl Engine {
                 }
             }
         }
+        self.scratch = buf;
         // If a stroke like "{PLOVER:SUSPEND}hello" turned output off and its
         // trailing text was suppressed, drop the unsent actions after the
         // command from saved_state so a later undo will not delete untyped text.
         if suspended_with_unsent
-            && let Some(last) = self.saved_state.translations.last_mut()
+            && let Some(last) = self.saved_state.translations_mut().last_mut()
             && let Some(pos) = last.formatting.iter().position(|a| {
                 a.data()
                     .command

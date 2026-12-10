@@ -14,13 +14,13 @@
 //! the rest runs while strokes go on. An edit patches the outlines it
 //! changed ([`Index::patch`]) instead of building it again.
 
+use std::borrow::Cow;
 use std::collections::hash_map::Entry;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::punctuation::fold_key;
 use super::{describe, Kind};
-use crate::dictionary::{Dictionary, DictionaryStack, Notation, Outline, Span, DELETED};
+use crate::dictionary::{Dictionary, DictionaryStack, FastBuildHasher, FastMap, Notation, Outline, Span, DELETED};
 use crate::labels::{self, Part};
 use crate::orthography::Orthography;
 use crate::stroke::Stroke;
@@ -198,19 +198,20 @@ pub struct Index {
     /// number-bar translations, rule overlay edits, and live `patch()` entries.
     extra: String,
     pub records: Vec<Record>,
-    forward: HashMap<Outline, u32>,
+    forward: FastMap<Outline, u32>,
     pub longest: usize,
+    has_prefix: bool,
     /// Flat CSR record-id list for `lexemes` (eliminates ~220k `Vec<u32>` allocs).
     lexeme_ids: Vec<u32>,
     /// Lower-case text (`fold_key`) → `(start, len)` in `lexeme_ids`, fewest strokes then keys first.
-    lexemes: HashMap<Box<str>, (u32, u32)>,
+    lexemes: FastMap<Box<str>, (u32, u32)>,
     /// Live `patch()` overrides on top of `lexemes` (empty until edited).
-    lexeme_overrides: HashMap<Box<str>, Vec<u32>>,
+    lexeme_overrides: FastMap<Box<str>, Vec<u32>>,
     /// Formatting commands ([`Piece::Command`]), fewest strokes then keys first.
     pub commands: Vec<u32>,
     /// Commands and shortcuts by their label, lower case ("ctrl+c",
     /// "toggle steno output"), fewest strokes then keys first.
-    labels: HashMap<Box<str>, Vec<u32>>,
+    labels: FastMap<Box<str>, Vec<u32>>,
     /// Records an edit replaced: still in `records`, so ids stay, but
     /// nothing points at them.
     dead: usize,
@@ -234,13 +235,14 @@ impl Index {
             source_texts: Vec::with_capacity(snapshot.sources.len()),
             extra: String::new(),
             records: Vec::with_capacity(est),
-            forward: HashMap::with_capacity(est),
+            forward: FastMap::with_capacity_and_hasher(est, FastBuildHasher),
             longest: 1,
+            has_prefix: false,
             lexeme_ids: Vec::new(),
-            lexemes: HashMap::new(),
-            lexeme_overrides: HashMap::new(),
+            lexemes: FastMap::with_hasher(FastBuildHasher),
+            lexeme_overrides: FastMap::with_hasher(FastBuildHasher),
             commands: Vec::new(),
-            labels: HashMap::new(),
+            labels: FastMap::with_hasher(FastBuildHasher),
             dead: 0,
         };
         for snap in snapshot.sources {
@@ -259,6 +261,9 @@ impl Index {
                     }
                     let id = index.records.len() as u32;
                     index.longest = index.longest.max(slot.key().len());
+                    if slot.key().first().is_some_and(|s| s.is_empty()) {
+                        index.has_prefix = true;
+                    }
                     let rec = make_record(slot.key(), translation, span, false, source, &mut index.extra);
                     index.records.push(rec);
                     slot.insert(id);
@@ -274,6 +279,9 @@ impl Index {
                 }
                 let id = index.records.len() as u32;
                 index.longest = index.longest.max(slot.key().len());
+                if slot.key().first().is_some_and(|s| s.is_empty()) {
+                    index.has_prefix = true;
+                }
                 let extra_span = Span::push(&mut index.extra, translation);
                 let rec = make_record(slot.key(), translation, extra_span, true, source, &mut index.extra);
                 index.records.push(rec);
@@ -283,13 +291,20 @@ impl Index {
         if notation.numbers {
             index.number_bar();
         }
-        let mut temp_lexemes: HashMap<Box<str>, Vec<u32>> = HashMap::new();
+        let mut temp_lexemes: FastMap<Box<str>, Vec<u32>> = FastMap::with_capacity_and_hasher(index.records.len() / 2, FastBuildHasher);
         for id in 0..index.records.len() as u32 {
-            for list in index.lists(id) {
-                match list {
-                    List::Lexeme(key) => temp_lexemes.entry(key).or_default().push(id),
-                    List::Label(key) => index.labels.entry(key).or_default().push(id),
-                    List::Commands => index.commands.push(id),
+            let record = &index.records[id as usize];
+            let text = index.text(record);
+            if !text.is_empty() {
+                temp_lexemes.entry(fold_key(text).into()).or_default().push(id);
+            }
+            if record.piece == Piece::Command {
+                index.commands.push(id);
+            }
+            if matches!(record.piece, Piece::Command | Piece::Other) {
+                let label = describe(index.translation(record)).1.to_lowercase();
+                if !label.is_empty() {
+                    index.labels.entry(label.into()).or_default().push(id);
                 }
             }
         }
@@ -301,7 +316,7 @@ impl Index {
         index.commands.sort_by_key(ord);
         let total_ids: usize = temp_lexemes.values().map(Vec::len).sum();
         let mut lexeme_ids = Vec::with_capacity(total_ids);
-        let mut lexemes = HashMap::with_capacity(temp_lexemes.len());
+        let mut lexemes = FastMap::with_capacity_and_hasher(temp_lexemes.len(), FastBuildHasher);
         for (key, mut rows) in temp_lexemes {
             rows.sort_by_key(ord);
             let start = u32::try_from(lexeme_ids.len()).expect("lexeme index exceeds u32");
@@ -416,8 +431,8 @@ impl Index {
         stack
             .entries()
             .iter()
-            // As Snapshot::take: the ones with entries() (not modal ones).
-            .filter(|e| e.enabled && (e.dictionary.as_json().is_some() || e.dictionary.as_rule().is_some()))
+            // Match Snapshot::take: every dictionary with entries() (not modal ones).
+            .filter(|e| e.enabled && (e.dictionary.as_json().is_some() || e.dictionary.as_rule().is_some() || e.dictionary.entries().is_some()))
             .find_map(|e| e.dictionary.peek(outline).map(|t| (t.into_owned(), e.dictionary.name().to_owned())))
     }
 
@@ -464,6 +479,9 @@ impl Index {
         self.records.push(rec);
         self.forward.insert(outline.into(), id);
         self.longest = self.longest.max(outline.len());
+        if outline.first().is_some_and(|s| s.is_empty()) {
+            self.has_prefix = true;
+        }
         let key = order(self.record(id));
         for list in self.lists(id) {
             match list {
@@ -533,14 +551,22 @@ impl Index {
     }
 
     /// The records whose text is `text`, any case.
+    #[inline]
     pub fn lexeme(&self, text: &str) -> &[u32] {
-        let key = fold_key(text);
+        let fast = is_already_folded_ascii(text);
+        let owned: String;
+        let key: &str = if fast {
+            text
+        } else {
+            owned = fold_key(text);
+            owned.as_str()
+        };
         if !self.lexeme_overrides.is_empty()
-            && let Some(ids) = self.lexeme_overrides.get(key.as_str())
+            && let Some(ids) = self.lexeme_overrides.get(key)
         {
             return ids.as_slice();
         }
-        match self.lexemes.get(key.as_str()) {
+        match self.lexemes.get(key) {
             Some(&(start, len)) => &self.lexeme_ids[start as usize..(start + len) as usize],
             None => &[],
         }
@@ -548,7 +574,11 @@ impl Index {
 
     /// The commands and shortcuts whose label is `text`, any case.
     pub fn labelled(&self, text: &str) -> &[u32] {
-        self.labels.get(text.trim().to_lowercase().as_str()).map_or(&[], Vec::as_slice)
+        let trimmed = text.trim();
+        if trimmed.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
+            return self.labels.get(trimmed).map_or(&[], Vec::as_slice);
+        }
+        self.labels.get(trimmed.to_lowercase().as_str()).map_or(&[], Vec::as_slice)
     }
 
     /// The commands and shortcuts with `text` as whole words in their label
@@ -629,6 +659,42 @@ impl Dictionary for IndexDictionary {
     fn lookup(&mut self, outline: &[Stroke]) -> Option<String> {
         self.0.get(outline).map(|id| self.0.translation(self.0.record(id)).to_owned())
     }
+    #[inline]
+    fn lookup_str(&mut self, outline: &[Stroke]) -> Option<Cow<'_, str>> {
+        self.0.get(outline).map(|id| Cow::Borrowed(self.0.translation(self.0.record(id))))
+    }
+    #[inline]
+    fn has_prefix(&self) -> bool {
+        self.0.has_prefix
+    }
+}
+
+/// True when `text` is already in [`fold_key`] form (pure ASCII, no uppercase,
+/// no leading/trailing whitespace, no tabs/newlines/double spaces), so
+/// [`Index::lexeme`] can look it up with zero allocations.
+#[inline]
+fn is_already_folded_ascii(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() {
+        return true;
+    }
+    let mut prev_space = true; // also rejects leading space
+    for &b in bytes {
+        if !b.is_ascii() || b.is_ascii_uppercase() {
+            return false;
+        }
+        if b == b' ' {
+            if prev_space {
+                return false;
+            }
+            prev_space = true;
+        } else if b.is_ascii_whitespace() {
+            return false;
+        } else {
+            prev_space = false;
+        }
+    }
+    !prev_space // rejects trailing space
 }
 
 fn keys(outline: &[Stroke]) -> u16 {

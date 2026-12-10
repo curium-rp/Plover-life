@@ -8,7 +8,6 @@
 //! translator and kept only if it writes the text so far: a mark's spacing
 //! and the capital after a full stop are checked, never guessed.
 
-use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -16,6 +15,7 @@ use super::index::Index;
 use super::punctuation::{all_caps, capital_first, lower_first};
 use super::rank::{order, Preference};
 use super::route::{Limits, Path, Reason, Resolved, Resolver, Retired};
+use crate::dictionary::{FastBuildHasher, FastMap};
 use crate::stroke::Stroke;
 
 /// Partial routes kept at each point of the text.
@@ -92,7 +92,7 @@ pub fn walk(index: &Arc<Index>, limits: Limits, preference: Preference, cancel: 
     let n = tokens.len();
     let mut player = Resolver::new(index, limits, cancel, text);
     let mut found = Found::default();
-    let mut options: HashMap<(usize, usize), Rc<Vec<Rc<Path>>>> = HashMap::new();
+    let mut options: FastMap<(usize, usize), Rc<Vec<Rc<Path>>>> = FastMap::with_hasher(FastBuildHasher);
     let mut states: Vec<Vec<State>> = vec![Vec::new(); n + 1];
     states[0].push(State::default());
     for i in 0..n {
@@ -137,13 +137,24 @@ pub fn walk(index: &Arc<Index>, limits: Limits, preference: Preference, cancel: 
                     pieces.push(option.clone());
                     // The translator read the strokes as other entries
                     // (TPH + -T as "in the"): not this route.
-                    let lens: Vec<usize> = pieces.iter().flat_map(|p| p.parts.iter().map(|part| part.len)).collect();
                     let retro = pieces.iter().flat_map(|p| &p.parts).any(|part| {
                         let effect = index.record(part.record).effect;
                         effect.retro_cap() || effect.retro_join()
                     });
-                    if !retro && bounds.is_some_and(|b| b != lens) {
-                        continue;
+                    if !retro
+                        && let Some(b) = bounds.as_ref()
+                    {
+                        let mut bi = b.iter();
+                        let mut mismatch = false;
+                        for part_len in pieces.iter().flat_map(|p| p.parts.iter().map(|part| part.len)) {
+                            if bi.next() != Some(&part_len) {
+                                mismatch = true;
+                                break;
+                            }
+                        }
+                        if mismatch || bi.next().is_some() {
+                            continue;
+                        }
                     }
                     let cost = (state.cost.0 + usize::from(option.spelled), steps.len(), state.cost.2 + option.keys);
                     let next = &mut states[j];

@@ -76,20 +76,26 @@ pub(crate) fn lookup_in(t: &Tables, stroke: Stroke) -> Option<String> {
     let repeat = 1 + usize::from(bits & BIT_S != 0) + 2 * usize::from(bits & BIT_T != 0);
 
     let selection = row[variant].as_str();
-    let mut output = selection.repeat(repeat);
     // Retro space commands are left bare so the spaces do not upset them.
     let retro = matches!(selection, "{*!}" | "{*?}");
+    let mut output = String::with_capacity(selection.len() * repeat + 16);
+    if !attach_left {
+        output.push_str("{}");
+    }
     if !retro {
-        output = format!(" {output} ");
         if attach_left {
-            output = format!("{{^}}{output}");
+            output.push_str("{^}");
         }
+        output.push(' ');
+    }
+    for _ in 0..repeat {
+        output.push_str(selection);
+    }
+    if !retro {
+        output.push(' ');
         if attach_right {
             output.push_str("{^}");
         }
-    }
-    if !attach_left {
-        output = format!("{{}}{output}");
     }
     if !attach_right {
         output.push_str("{}");

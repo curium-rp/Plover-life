@@ -545,9 +545,10 @@ mod recipe {
         assert!(json.contains(r#""group":"join","active":true"#), "{json}");
         assert!(json.contains(r#""group":"join","active":false"#), "{json}");
 
-        // Under Long preference too, forward stays active and retro folds as inactive alternative.
+        // Under Long preference too, forward stays active and retro folds as inactive alternative,
+        // and the simpler command chord (SP) still wins ties over SP-S.
         let long = advanced(&both, "paperpress", Preference::Long, &|| false).unwrap();
-        assert_eq!(outlines(&long), ["PAEURP/SP-S/PRES"]);
+        assert_eq!(outlines(&long), ["PAEURP/SP/PRES"]);
         assert_eq!(long.rows[0].parts.len(), 4);
         assert!(long.rows[0].parts[1].active);
         assert!(!long.rows[0].parts[3].active);
@@ -626,13 +627,15 @@ mod recipe {
         let index = Arc::new(Index::build(&stack, Notation::LAPWING, true, orthography()));
 
         let outraged = search(&index, "outraged");
-        assert_eq!((outraged.rows[0].kind, outlines(&outraged)), (RowKind::Built, vec!["OUT/RAEUPBLG/-D".to_owned()]));
+        assert_eq!((outraged.rows[0].kind, outraged.rows[0].outline.as_str()), (RowKind::Built, "OUT/RAEUPBLG/-D"));
+        assert!(outlines(&outraged).contains(&"OUT/RAEUPBLGD".to_owned()), "folded chain variant: {:?}", outlines(&outraged));
 
         let teasel = search(&index, "teasel");
         assert_eq!((teasel.rows[0].kind, outlines(&teasel)), (RowKind::Built, vec!["TAEZ/KWREL".to_owned()]));
 
         let telephonists = search(&index, "telephonists");
-        assert_eq!((telephonists.rows[0].kind, outlines(&telephonists)), (RowKind::Built, vec!["TEFL/KWREUFT/-Z".to_owned()]));
+        assert_eq!((telephonists.rows[0].kind, telephonists.rows[0].outline.as_str()), (RowKind::Built, "TEFL/KWREUFT/-Z"));
+        assert!(outlines(&telephonists).contains(&"TEFL/KWREUFTZ".to_owned()), "folded chain variant: {:?}", outlines(&telephonists));
 
         let disgorging = search(&index, "disgorging");
         assert_eq!((disgorging.rows[0].kind, outlines(&disgorging)), (RowKind::Built, vec!["TKEUS/TKPWORPBLG/-G".to_owned()]));
@@ -645,6 +648,85 @@ mod recipe {
     fn a_newer_search_retires_this_one() {
         let index = index(&[("main.json", PLOVER)]);
         assert_eq!(advanced(&index, "cat", Preference::Short, &|| true), Err(Retired));
+    }
+
+    #[test]
+    fn cross_referenced_search_bugs_fixed() {
+        // 1. Labelled command/shortcut must not block built routes or fingerspelling.
+        let idx1 = index(&[(
+            "main.json",
+            r#"{"HRO*ER": "{>}", "HROER": "lower", "KAEUS": "case", "SP": "{^}", "KR*": "{&c}", "T*": "{&t}", "R*": "{&r}", "HR*": "{&l}"}"#,
+        )]);
+        let lc = search(&idx1, "lowercase");
+        assert_eq!(outlines(&lc)[0], "HROER/SP/KAEUS", "built join must outrank labelled command: {:?}", outlines(&lc));
+        assert!(outlines(&lc).contains(&"HRO*ER".to_owned()), "labelled command stays listed");
+
+        // 2. Folded suffix card merges alternative root outlines into choices.
+        let idx2 = index(&[(
+            "main.json",
+            r#"{"PROP/TKPWAEUGS": "propagation", "PRO/PA/TKPWAEUGS": "propagation", "-Z": "{^s}"}"#,
+        )]);
+        let props = search(&idx2, "propagations");
+        let folded = props.rows.iter().find(|r| r.parts.iter().any(|p| p.kind == "folded")).expect("folded card");
+        assert!(folded.parts[0].choices.contains(&"PROP/TKPWAEUGSZ".to_owned()), "{:?}", folded.parts[0].choices);
+        assert!(folded.parts[0].choices.contains(&"PRO/PA/TKPWAEUGSZ".to_owned()), "{:?}", folded.parts[0].choices);
+
+        // 3. joins() case filtering (no mixed_join) & letter_root guard.
+        let idx3 = index(&[(
+            "main.json",
+            r##"{"#RAOE": "Re", "PRES": "press", "SP": "{^}", "HRO*ER": "{>}",
+                "PW*/SP-S": "b", "-O": "{^o}", "PW*": "{&b}", "O*": "{&o}"}"##,
+        )]);
+        let repress = search(&idx3, "repress");
+        assert!(!outlines(&repress).iter().any(|o| o.contains("#RAOE")), "must not lower proper noun in join: {:?}", outlines(&repress));
+        let bo = search(&idx3, "bo");
+        assert_eq!(bo.rows[0].kind, RowKind::Spelled, "lone letter root 'b' must not build 'bo': {:?}", outlines(&bo));
+        assert_eq!(bo.rows[0].outline, "PW*/O*");
+
+        // 4. prefix_and_word runs even when stem_and_ending matched a 1-letter suffix.
+        let idx4 = index(&[(
+            "main.json",
+            r#"{"RE": "{re^}", "A/SES": "assess", "RAES": "reasse", "SES": "{^s}", "-S": "{^s}"}"#,
+        )]);
+        let reassess = search(&idx4, "reassess");
+        assert!(outlines(&reassess).contains(&"RE/A/SES".to_owned()), "prefix+word must not be hidden: {:?}", outlines(&reassess));
+
+        // 5. stem_and_ending 3-tier orthography rule check: hope + {^ed} beats hop + {^ed} for "hoped".
+        let idx5 = index(&[(
+            "main.json",
+            r#"{"HOP": "hop", "HOEP": "hope", "-D": "{^ed}"}"#,
+        )]);
+        let hoped = search(&idx5, "hoped");
+        assert!(outlines(&hoped).iter().all(|o| !o.starts_with("HOP/")), "ruled respelled root must win tier 1 over unruled own-letter tier 2: {:?}", outlines(&hoped));
+        assert!(outlines(&hoped).contains(&"HOEP/-D".to_owned()));
+
+        // 6. rank.rs under Long preference prefers longer lexical outline, not clumsier command chord.
+        let idx6 = index(&[(
+            "main.json",
+            r#"{"PAEURP": "paper", "PAEUP/ER": "paper", "PRES": "press", "SP": "{^}", "SP-S": "{^}"}"#,
+        )]);
+        let long = advanced(&idx6, "paperpress", Preference::Long, &|| false).unwrap();
+        assert_eq!(long.rows[0].outline, "PAEUP/ER/SP/PRES");
+
+        // 7. chain() folded suffixes (draughtsmanship) & joined-word + suffix fallback (bedstaves).
+        let idx7 = index(&[(
+            "main.json",
+            r#"{"TKRAUFT": "draught", "-S": "{^s}", "PHAPB": "{^man}", "SHEUP": "{^ship}",
+                "PWED": "bed", "STAEUF": "stave", "SP": "{^}", "-Z": "{^s}"}"#,
+        )]);
+        let draughts = search(&idx7, "draughtsmanship");
+        assert!(outlines(&draughts).contains(&"TKRAUFTS/PHAPB/SHEUP".to_owned()), "folded suffix inside chain: {:?}", outlines(&draughts));
+        let bedstaves = search(&idx7, "bedstaves");
+        assert!(
+            outlines(&bedstaves).iter().any(|o| o == "PWED/SP/STAEUF/-Z" || o == "PWED/SP/STAEUF/-S"),
+            "joined-word + suffix chain: {:?}",
+            outlines(&bedstaves)
+        );
+        assert!(
+            outlines(&bedstaves).iter().any(|o| o == "PWED/SP/STAEUFS" || o == "PWED/SP/STAEUFZ"),
+            "folded joined-word + suffix chain: {:?}",
+            outlines(&bedstaves)
+        );
     }
 }
 

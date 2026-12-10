@@ -24,9 +24,21 @@ impl Preference {
 pub fn order(index: &Index, paths: &mut [Path], preference: Preference) {
     let direction: i64 = if preference == Preference::Long { -1 } else { 1 };
     let key = |p: &Path| {
-        let commands = p.parts.iter().filter(|part| index.record(part.record).piece == super::index::Piece::Command).map(|part| part.len).sum::<usize>();
+        let mut commands = 0usize;
+        let mut command_keys = 0u16;
+        let mut untaught = 0usize;
+        for part in &p.parts {
+            let rec = index.record(part.record);
+            if rec.piece == super::index::Piece::Command {
+                commands += part.len;
+                command_keys = command_keys.saturating_add(rec.keys);
+            }
+            if !taught(index, &rec.outline) {
+                untaught += 1;
+            }
+        }
         let lexical = (p.steps.len() - commands) as i64;
-        let untaught = p.parts.iter().filter(|part| !taught(index, &index.record(part.record).outline)).count();
+        let lexical_keys = p.keys.saturating_sub(command_keys) as i64;
         (
             [
                 p.labelled as i64,
@@ -40,7 +52,8 @@ pub fn order(index: &Index, paths: &mut [Path], preference: Preference) {
             lexical * direction,
             lead_rank(p.lead),
             commands,
-            p.keys as i64 * direction,
+            lexical_keys * direction,
+            command_keys,
             untaught,
         )
     };

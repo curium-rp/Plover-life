@@ -11,10 +11,9 @@
 //! once after each stroke, as Plover's plugin hooks the `stroked` event.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::path::Path;
 
-use super::{file_name, longest, read_entries, read_text, Dictionary, LoadError, Notation, Outline};
+use super::{file_name, longest, read_entries, read_text, Dictionary, FastBuildHasher, FastMap, LoadError, Notation, Outline};
 use crate::json;
 use crate::stroke::Stroke;
 
@@ -56,12 +55,20 @@ struct State {
 pub struct ModalDictionary {
     name: String,
     options: ModalOptions,
-    entry: HashMap<Outline, String>,
-    dict: HashMap<Outline, String>,
-    exit: HashMap<Outline, String>,
+    entry: FastMap<Outline, String>,
+    dict: FastMap<Outline, String>,
+    exit: FastMap<Outline, String>,
     longest_key: usize,
+    has_prefix: bool,
+    /// 64-bit bloom mask on last stroke of `entry` keys (8 bytes) for fast miss when inactive.
+    entry_last_bloom: u64,
     invalid: usize,
     state: State,
+}
+
+#[inline]
+fn stroke_bloom_bit(s: Stroke) -> u64 {
+    1u64 << (((s.bits() as u64).wrapping_mul(0x517c_c1b7_2722_0a95) >> 58) & 63)
 }
 
 impl ModalDictionary {
@@ -80,9 +87,9 @@ impl ModalDictionary {
             ignore_folding: flag("ignore_folding", defaults.ignore_folding),
         };
         let mut invalid = 0;
-        let mut table = |key: &str| -> Result<HashMap<Outline, String>, json::Error> {
+        let mut table = |key: &str| -> Result<FastMap<Outline, String>, json::Error> {
             match value.get(key) {
-                None | Some(json::Value::Null) => Ok(HashMap::new()),
+                None | Some(json::Value::Null) => Ok(FastMap::with_hasher(FastBuildHasher)),
                 Some(json::Value::Object(pairs)) => {
                     let (t, n) = read_entries(pairs, notation);
                     invalid += n;
@@ -96,6 +103,13 @@ impl ModalDictionary {
         let dict = table("dict")?;
         let exit = table("exit")?;
         let longest_key = longest(&entry).max(longest(&dict)).max(longest(&exit));
+        let has_prefix = [&entry, &dict, &exit].iter().any(|t| t.keys().any(|k| k.first().is_some_and(|s| s.is_empty())));
+        let mut entry_last_bloom = 0u64;
+        for k in entry.keys() {
+            if let Some(&last) = k.last() {
+                entry_last_bloom |= stroke_bloom_bit(last);
+            }
+        }
         Ok(ModalDictionary {
             name: name.to_owned(),
             options,
@@ -103,6 +117,8 @@ impl ModalDictionary {
             dict,
             exit,
             longest_key,
+            has_prefix,
+            entry_last_bloom,
             invalid,
             state: State { new_stroke: true, ..State::default() },
         })
@@ -153,6 +169,10 @@ impl Dictionary for ModalDictionary {
     }
 
     fn lookup(&mut self, key: &[Stroke]) -> Option<String> {
+        self.lookup_str(key).map(Cow::into_owned)
+    }
+
+    fn lookup_str(&mut self, key: &[Stroke]) -> Option<Cow<'_, str>> {
         if key.len() > self.longest_key {
             return None;
         }
@@ -180,11 +200,12 @@ impl Dictionary for ModalDictionary {
                         s.to_activate = true;
                     }
                 }
-                return Some(text.clone());
+                return Some(Cow::Borrowed(text.as_str()));
             }
         }
 
         if (!s.activated || !self.options.exclude_entry)
+            && (self.entry_last_bloom & stroke_bloom_bit(key[key.len() - 1])) != 0
             && let Some(text) = self.entry.get(key)
         {
             if key.len() >= s.matched_len {
@@ -193,9 +214,14 @@ impl Dictionary for ModalDictionary {
                 s.to_activate = true;
                 s.to_deactivate = false;
             }
-            return Some(text.clone());
+            return Some(Cow::Borrowed(text.as_str()));
         }
         None
+    }
+
+    #[inline]
+    fn has_prefix(&self) -> bool {
+        self.has_prefix
     }
 
     fn stroke_done(&mut self) {

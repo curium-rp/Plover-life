@@ -15,6 +15,7 @@ pub const KEYS: [&str; 23] = [
 const NUMBER: u32 = 1;
 const MIDDLE: u32 = 0b1_1111 << 8; // A- O- * -E -U
 const RIGHT: u32 = 0b11_1111_1111 << 13; // -F .. -Z
+const KEY_CHARS: [u8; 23] = *b"#STKPWHRAO*EUFRPBLGTSDZ";
 
 /// Key index of the first key that can follow a `-` in an outline.
 const FIRST_AFTER_HYPHEN: usize = 11;
@@ -31,10 +32,42 @@ pub struct Stroke(u32);
 
 impl Stroke {
     pub const EMPTY: Stroke = Stroke(0);
+    pub const STAR: Stroke = Stroke(1 << 10);
+    pub const SUFFIX_S: Stroke = Stroke(1 << 20);
+    pub const SUFFIX_D: Stroke = Stroke(1 << 21);
+    pub const SUFFIX_Z: Stroke = Stroke(1 << 22);
+    pub const SUFFIX_G: Stroke = Stroke(1 << 18);
 
     /// Index of a steno key name in [`KEYS`].
+    #[inline]
     pub fn key_index(key: &str) -> Option<usize> {
-        KEYS.iter().position(|k| *k == key)
+        let b = key.as_bytes();
+        Some(match b {
+            b"#" => 0,
+            b"S-" => 1,
+            b"T-" => 2,
+            b"K-" => 3,
+            b"P-" => 4,
+            b"W-" => 5,
+            b"H-" => 6,
+            b"R-" => 7,
+            b"A-" => 8,
+            b"O-" => 9,
+            b"*" => 10,
+            b"-E" => 11,
+            b"-U" => 12,
+            b"-F" => 13,
+            b"-R" => 14,
+            b"-P" => 15,
+            b"-B" => 16,
+            b"-L" => 17,
+            b"-G" => 18,
+            b"-T" => 19,
+            b"-S" => 20,
+            b"-D" => 21,
+            b"-Z" => 22,
+            _ => return None,
+        })
     }
 
     /// The stroke with these keys. Unknown key names are ignored.
@@ -43,6 +76,7 @@ impl Stroke {
     }
 
     /// This stroke plus one key (unknown names leave it unchanged).
+    #[inline]
     pub fn with(self, key: &str) -> Stroke {
         match Stroke::key_index(key) {
             Some(i) => Stroke(self.0 | 1 << i),
@@ -50,41 +84,49 @@ impl Stroke {
         }
     }
 
-    pub fn union(self, other: Stroke) -> Stroke {
+    #[inline]
+    pub const fn union(self, other: Stroke) -> Stroke {
         Stroke(self.0 | other.0)
     }
 
+    #[inline]
     pub fn contains(self, key: &str) -> bool {
         Stroke::key_index(key).is_some_and(|i| self.0 & 1 << i != 0)
     }
 
-    pub fn is_empty(self) -> bool {
+    #[inline]
+    pub const fn is_empty(self) -> bool {
         self.0 == 0
     }
 
     /// Every key of `other` is in this stroke.
-    pub fn includes(self, other: Stroke) -> bool {
+    #[inline]
+    pub const fn includes(self, other: Stroke) -> bool {
         self.0 & other.0 == other.0
     }
 
     /// The right-hand consonants, `-F` to `-Z`: what Hold-to-Move taps
     /// while a starter is held (`search-engine.md` §9).
-    pub fn right(self) -> Stroke {
+    #[inline]
+    pub const fn right(self) -> Stroke {
         Stroke(self.0 & RIGHT)
     }
 
     /// Everything but the right-hand consonants: a starter such as `STPH`,
     /// `#TPH` or `STPH*`.
-    pub fn left(self) -> Stroke {
+    #[inline]
+    pub const fn left(self) -> Stroke {
         Stroke(self.0 & !RIGHT)
     }
 
     /// Raw bits, key `i` of [`KEYS`] at bit `i`.
-    pub fn bits(self) -> u32 {
+    #[inline]
+    pub const fn bits(self) -> u32 {
         self.0
     }
 
-    pub fn from_bits(bits: u32) -> Stroke {
+    #[inline]
+    pub const fn from_bits(bits: u32) -> Stroke {
         Stroke(bits & ((1 << KEYS.len()) - 1))
     }
 
@@ -97,31 +139,45 @@ impl Stroke {
     /// a space for each key not pressed. The paper tape lines these up in
     /// columns, so `KAT` puts K, A and T under their own keys.
     pub fn to_tape(self) -> String {
-        KEYS.iter()
-            .enumerate()
-            .map(|(i, key)| if self.0 & 1 << i != 0 { key.trim_matches('-') } else { " " })
-            .collect()
+        let mut buf = [b' '; 23];
+        let mut bits = self.0;
+        while bits != 0 {
+            let i = bits.trailing_zeros() as usize;
+            buf[i] = KEY_CHARS[i];
+            bits &= bits - 1;
+        }
+        String::from_utf8(buf.to_vec()).unwrap()
+    }
+
+    /// Appends this stroke's RTF/CRE outline to `out`.
+    #[inline]
+    pub(crate) fn write_outline_to(self, out: &mut String) {
+        let bits = self.0;
+        if bits == 0 {
+            return;
+        }
+        if bits & NUMBER != 0 {
+            out.push('#');
+        }
+        let mut need_hyphen = (bits & MIDDLE) == 0;
+        let mut rem = bits & !NUMBER;
+        while rem != 0 {
+            let i = rem.trailing_zeros() as usize;
+            rem &= rem - 1;
+            if i >= 13 && need_hyphen {
+                out.push('-');
+                need_hyphen = false;
+            }
+            out.push(KEY_CHARS[i] as char);
+        }
     }
 
     /// The outline as written in dictionaries (RTF/CRE steno order), e.g.
     /// `STKPW`, `-FRP`, `#S`, `KWR-B`. The number key stays as `#`; turning
     /// `#S` into `1` is the translator's choice.
     pub fn to_outline(self) -> String {
-        let bits = self.0;
-        let mut out = String::new();
-        if bits & NUMBER != 0 {
-            out.push('#');
-        }
-        for (i, key) in KEYS.iter().enumerate().skip(1) {
-            if bits & 1 << i == 0 {
-                continue;
-            }
-            // A right-hand key with no vowel or star before it needs the hyphen.
-            if i >= 13 && bits & MIDDLE == 0 && bits & RIGHT & ((1 << i) - 1) == 0 {
-                out.push('-');
-            }
-            out.push_str(key.trim_matches('-'));
-        }
+        let mut out = String::with_capacity(self.0.count_ones() as usize + 1);
+        self.write_outline_to(&mut out);
         out
     }
 

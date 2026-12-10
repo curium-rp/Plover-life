@@ -6,17 +6,21 @@
 //! a list of translations to undo and a list to do, which the formatter turns
 //! into output.
 
-use crate::dictionary::{DictionaryStack, Notation};
-use crate::formatting::{Action, Formatter, Output, RetroFormatter};
+use crate::dictionary::{DictionaryStack, Notation, Outline};
+use crate::formatting::{Actions, Formatter, Output, RetroFormatter};
 use crate::orthography::Orthography;
 use crate::stroke::Stroke;
 
 /// Keys that may carry a suffix folded into the last stroke (`-Z -D -S -G`).
 pub const SUFFIX_KEYS: [&str; 4] = ["-Z", "-D", "-S", "-G"];
+const SUFFIX_STROKES: [Stroke; 4] = [Stroke::SUFFIX_Z, Stroke::SUFFIX_D, Stroke::SUFFIX_S, Stroke::SUFFIX_G];
+const ALL_SUFFIX_BITS: u32 =
+    Stroke::SUFFIX_Z.bits() | Stroke::SUFFIX_D.bits() | Stroke::SUFFIX_S.bits() | Stroke::SUFFIX_G.bits();
 
 /// The stroke that undoes when no dictionary defines it.
-pub fn undo_stroke() -> Stroke {
-    Stroke::from_keys(["*"])
+#[inline]
+pub const fn undo_stroke() -> Stroke {
+    Stroke::STAR
 }
 
 /// Plover's "back" for undo with nothing left to undo.
@@ -27,15 +31,15 @@ pub const BACK_STRING: &str = if cfg!(target_os = "macos") {
 };
 
 /// Strokes and what they translated to.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Translation {
-    pub strokes: Vec<Stroke>,
+    pub strokes: Outline,
     /// `None` when no dictionary has the outline: the raw steno is written.
     pub english: Option<String>,
     /// Translations this one replaced; undoing it puts them back.
     pub replaced: Vec<Translation>,
     /// The actions the formatter made for it.
-    pub formatting: Vec<Action>,
+    pub formatting: Actions,
     pub is_retrospective_command: bool,
     /// The caller's id of the stroke that made it. Its `strokes` don't say:
     /// they can be joined, toggled, or a retrospective command's alone.
@@ -51,8 +55,16 @@ impl PartialEq for Translation {
 }
 
 impl Translation {
-    pub fn new(strokes: Vec<Stroke>, english: Option<String>) -> Translation {
-        Translation { strokes, english, replaced: Vec::new(), formatting: Vec::new(), is_retrospective_command: false, made_by: 0, toggled: Vec::new() }
+    pub fn new(strokes: impl Into<Outline>, english: Option<String>) -> Translation {
+        Translation {
+            strokes: strokes.into(),
+            english,
+            replaced: Vec::new(),
+            formatting: Actions::Empty,
+            is_retrospective_command: false,
+            made_by: 0,
+            toggled: Vec::new(),
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -80,26 +92,78 @@ impl Translation {
 /// Recent translations (Plover's `_State`).
 #[derive(Clone, Debug, Default)]
 pub struct State {
-    pub translations: Vec<Translation>,
+    translations: Vec<Translation>,
+    /// Index of the oldest live translation in `translations`; compacted in
+    /// batches to avoid memmoving ~100 translations on every single stroke.
+    head: usize,
     /// The newest translation that no longer fits; kept as context.
     pub tail: Option<Translation>,
 }
 
 impl State {
+    #[inline]
+    pub fn translations(&self) -> &[Translation] {
+        &self.translations[self.head..]
+    }
+
+    #[inline]
+    pub fn translations_mut(&mut self) -> &mut [Translation] {
+        &mut self.translations[self.head..]
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.translations.len() - self.head
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.head == self.translations.len()
+    }
+
+    #[inline]
+    fn push(&mut self, t: Translation) {
+        self.translations.push(t);
+    }
+
+    #[inline]
+    fn extend(&mut self, ts: Vec<Translation>) {
+        self.translations.extend(ts);
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<Translation> {
+        if self.head < self.translations.len() {
+            self.translations.pop()
+        } else {
+            None
+        }
+    }
+
     fn restrict_size(&mut self, n: usize) {
+        let live = &self.translations[self.head..];
         let mut strokes = 0;
         let mut keep = 0;
-        for t in self.translations.iter().rev() {
+        for t in live.iter().rev() {
             strokes += t.len();
             keep += 1;
             if strokes >= n {
                 break;
             }
         }
-        let drop = self.translations.len() - keep;
+        let drop = live.len() - keep;
         if drop > 0 {
-            self.tail = Some(self.translations[drop - 1].clone());
-            self.translations.drain(..drop);
+            let new_head = self.head + drop;
+            // Free dropped slots promptly and keep the newest dropped one as `tail`.
+            for slot in &mut self.translations[self.head..new_head - 1] {
+                *slot = Translation::default();
+            }
+            self.tail = Some(std::mem::take(&mut self.translations[new_head - 1]));
+            self.head = new_head;
+            if self.head >= 64 {
+                self.translations.drain(..self.head);
+                self.head = 0;
+            }
         }
     }
 }
@@ -130,13 +194,17 @@ fn repeat_count(cmdline: &str) -> usize {
 
 fn macro_for(mapping: Option<&str>, stroke: Stroke) -> Option<Macro> {
     let Some(mapping) = mapping else {
-        return (stroke == undo_stroke()).then_some(Macro::Undo);
+        return (stroke == Stroke::STAR).then_some(Macro::Undo);
     };
+    let first = *mapping.as_bytes().first()?;
+    if first != b'{' && first != b'=' {
+        return None;
+    }
     let (name, cmdline) = match mapping {
-        "{*}" => ("retro_toggle_asterisk", ""),
-        "{*!}" => ("retro_delete_space", ""),
-        "{*?}" => ("retro_insert_space", ""),
-        "{*+}" => ("repeat_last_stroke", ""),
+        "{*}" => return Some(Macro::RetroToggleAsterisk),
+        "{*!}" => return Some(Macro::RetroDeleteSpace),
+        "{*?}" => return Some(Macro::RetroInsertSpace),
+        "{*+}" => return Some(Macro::RepeatLastStroke),
         m => {
             // Plover's `=\w+(:|$)`: `=name` or `=name:cmdline`.
             let rest = m.strip_prefix('=')?;
@@ -152,21 +220,30 @@ fn macro_for(mapping: Option<&str>, stroke: Stroke) -> Option<Macro> {
         }
     };
     // Plover's plugin registry ignores case.
-    let lower = name.to_ascii_lowercase();
-    match lower.as_str() {
-        "repeat_last_translation" => return Some(Macro::RepeatLastTranslation(repeat_count(cmdline))),
-        "repeat_last_word" => return Some(Macro::RepeatLastWord(repeat_count(cmdline))),
-        "repeat_last_fragment" => return Some(Macro::RepeatLastFragment(repeat_count(cmdline))),
-        "repeat_last_character" => return Some(Macro::RepeatLastCharacter(repeat_count(cmdline))),
-        _ => {}
+    if name.eq_ignore_ascii_case("repeat_last_translation") {
+        return Some(Macro::RepeatLastTranslation(repeat_count(cmdline)));
     }
-    let found = match lower.as_str() {
-        "undo" => Macro::Undo,
-        "repeat_last_stroke" => Macro::RepeatLastStroke,
-        "retro_toggle_asterisk" | "retrospective_toggle_asterisk" => Macro::RetroToggleAsterisk,
-        "retro_delete_space" | "retrospective_delete_space" => Macro::RetroDeleteSpace,
-        "retro_insert_space" | "retrospective_insert_space" => Macro::RetroInsertSpace,
-        _ => return Some(Macro::Invalid),
+    if name.eq_ignore_ascii_case("repeat_last_word") {
+        return Some(Macro::RepeatLastWord(repeat_count(cmdline)));
+    }
+    if name.eq_ignore_ascii_case("repeat_last_fragment") {
+        return Some(Macro::RepeatLastFragment(repeat_count(cmdline)));
+    }
+    if name.eq_ignore_ascii_case("repeat_last_character") {
+        return Some(Macro::RepeatLastCharacter(repeat_count(cmdline)));
+    }
+    let found = if name.eq_ignore_ascii_case("undo") {
+        Macro::Undo
+    } else if name.eq_ignore_ascii_case("repeat_last_stroke") {
+        Macro::RepeatLastStroke
+    } else if name.eq_ignore_ascii_case("retro_toggle_asterisk") || name.eq_ignore_ascii_case("retrospective_toggle_asterisk") {
+        Macro::RetroToggleAsterisk
+    } else if name.eq_ignore_ascii_case("retro_delete_space") || name.eq_ignore_ascii_case("retrospective_delete_space") {
+        Macro::RetroDeleteSpace
+    } else if name.eq_ignore_ascii_case("retro_insert_space") || name.eq_ignore_ascii_case("retrospective_insert_space") {
+        Macro::RetroInsertSpace
+    } else {
+        return Some(Macro::Invalid);
     };
     Some(if cmdline.is_empty() { found } else { Macro::Invalid })
 }
@@ -221,7 +298,9 @@ impl Translator {
     }
 
     pub fn clear_state(&mut self) {
-        self.state = State::default();
+        self.state.translations.clear();
+        self.state.head = 0;
+        self.state.tail = None;
     }
 
     /// Translates one stroke and returns what to send.
@@ -232,13 +311,26 @@ impl Translator {
     /// The same, for a stroke the caller numbers, so [`undid`](Self::undid)
     /// can name it later.
     pub fn translate_as(&mut self, id: u64, stroke: Stroke) -> Vec<Output> {
+        self.translate_as_internal(id, stroke);
+        std::mem::take(&mut self.output)
+    }
+
+    /// Translates one stroke into `buf` (reusing its capacity across strokes).
+    pub(crate) fn translate_as_into(&mut self, id: u64, stroke: Stroke, buf: &mut Vec<Output>) {
+        self.translate_as_internal(id, stroke);
+        buf.clear();
+        std::mem::swap(&mut self.output, buf);
+    }
+
+    #[inline]
+    fn translate_as_internal(&mut self, id: u64, stroke: Stroke) {
+        self.output.clear();
         self.id = id;
         self.toggled.clear();
         self.undid = None;
         self.translate_stroke(stroke);
         self.flush(Vec::new());
         self.dictionary.stroke_done();
-        std::mem::take(&mut self.output)
     }
 
     /// The strokes the last one took back if it was an undo, else `None`.
@@ -252,14 +344,14 @@ impl Translator {
         self.state.restrict_size(n);
     }
 
-    fn flush(&mut self, extra: Vec<Translation>) {
+    fn flush(&mut self, mut extra: Vec<Translation>) {
         let undo = std::mem::take(&mut self.to_undo);
         let to_do = std::mem::take(&mut self.to_do);
-        let len = self.state.translations.len();
+        let len = self.state.len();
         let split = len - to_do;
-        let mut extra = extra;
         if !undo.is_empty() || to_do > 0 || !extra.is_empty() {
-            let (prev, todo) = self.state.translations.split_at_mut(split);
+            let head = self.state.head;
+            let (prev, todo) = self.state.translations[head..].split_at_mut(split);
             let prev: &mut [Translation] = if prev.is_empty() {
                 match &mut self.state.tail {
                     Some(t) => std::slice::from_mut(t),
@@ -268,61 +360,82 @@ impl Translator {
             } else {
                 prev
             };
-            let mut todo: Vec<&mut Translation> = todo.iter_mut().chain(extra.iter_mut()).collect();
-            let out = self.formatter.format(&undo, &mut todo, prev, &self.orthography, self.notation);
-            self.output.extend(out);
+            if extra.is_empty() {
+                self.formatter.format_slice(&undo, todo, prev, &self.orthography, self.notation, &mut self.output);
+            } else {
+                let mut todo_refs: Vec<&mut Translation> = todo.iter_mut().chain(extra.iter_mut()).collect();
+                let out = self.formatter.format(&undo, &mut todo_refs, prev, &self.orthography, self.notation);
+                self.output.extend(out);
+            }
         }
         self.resize();
     }
 
-    fn lookup_strokes(&mut self, strokes: &[Stroke]) -> Option<String> {
-        self.dictionary.lookup(strokes)
+    /// Stack-allocated list of up to 4 folded suffixes present on a stroke.
+    fn involved_suffixes(&mut self, stroke: Stroke, max_len: usize) -> (usize, [(Stroke, String); 4]) {
+        let mut items: [(Stroke, String); 4] = Default::default();
+        if stroke.bits() & ALL_SUFFIX_BITS == 0 {
+            return (0, items);
+        }
+        let mut len = 0usize;
+        for suffix in SUFFIX_STROKES {
+            if stroke.bits() & suffix.bits() == 0 {
+                continue;
+            }
+            if let Some(m) = self.dictionary.lookup_str_with_max(&[suffix], max_len) {
+                items[len] = (suffix, m.into_owned());
+                len += 1;
+            }
+        }
+        (len, items)
     }
 
-    fn lookup_with_suffix(&mut self, strokes: &[Stroke], suffixes: &[(Stroke, String)]) -> Option<String> {
+    fn lookup_slice_with_suffix(
+        &mut self,
+        max_len: usize,
+        buf: &mut [Stroke],
+        suffixes: &[(Stroke, String)],
+    ) -> Option<String> {
         if suffixes.is_empty() {
-            return self.lookup_strokes(strokes);
+            return self.dictionary.lookup_str_with_max(buf, max_len).map(|s| s.into_owned());
         }
+        let last_idx = buf.len().checked_sub(1)?;
+        let orig = buf[last_idx];
         for (suffix_stroke, suffix_mapping) in suffixes {
-            let mut main = strokes.to_vec();
-            let last = main.last_mut()?;
-            *last = Stroke::from_bits(last.bits() & !suffix_stroke.bits());
-            if let Some(m) = self.lookup_strokes(&main) {
-                return Some(format!("{m} {suffix_mapping}"));
+            buf[last_idx] = Stroke::from_bits(orig.bits() & !suffix_stroke.bits());
+            let hit = self.dictionary.lookup_str_with_max(buf, max_len).map(|m| {
+                let mut out = String::with_capacity(m.len() + 1 + suffix_mapping.len());
+                out.push_str(&m);
+                out.push(' ');
+                out.push_str(suffix_mapping);
+                out
+            });
+            buf[last_idx] = orig;
+            if hit.is_some() {
+                return hit;
             }
         }
         None
     }
 
-    fn involved_suffixes(&mut self, stroke: Stroke) -> Vec<(Stroke, String)> {
-        let mut out = Vec::new();
-        for key in SUFFIX_KEYS {
-            let suffix = Stroke::from_keys([key]);
-            if stroke.bits() & suffix.bits() != suffix.bits() {
-                continue;
-            }
-            if let Some(m) = self.lookup_strokes(&[suffix]) {
-                out.push((suffix, m));
-            }
-        }
-        out
-    }
-
     /// A lookup that also tries folded suffixes (used by retro insert space).
     pub fn lookup(&mut self, strokes: &[Stroke], suffix: bool) -> Option<String> {
-        if let Some(r) = self.lookup_strokes(strokes) {
-            return Some(r);
+        let max_len = self.dictionary.longest_key();
+        if let Some(r) = self.dictionary.lookup_str_with_max(strokes, max_len) {
+            return Some(r.into_owned());
         }
         if !suffix {
             return None;
         }
-        let suffixes = self.involved_suffixes(*strokes.last()?);
-        if suffixes.is_empty() {
+        let (slen, sitems) = self.involved_suffixes(*strokes.last()?, max_len);
+        if slen == 0 {
             return None;
         }
-        self.lookup_with_suffix(strokes, &suffixes)
+        let mut buf = strokes.to_vec();
+        self.lookup_slice_with_suffix(max_len, &mut buf, &sitems[..slen])
     }
 
+    #[inline]
     fn previous_word_is_finished(last: &[Translation]) -> bool {
         match last.last().and_then(|t| t.formatting.last()) {
             Some(a) => a.data().word_is_finished,
@@ -330,33 +443,48 @@ impl Translator {
         }
     }
 
-    fn lookup_with_prefix(&mut self, max_len: usize, last_finished: bool, strokes: &[Stroke], suffixes: &[(Stroke, String)]) -> Option<String> {
-        if strokes.len() < max_len && last_finished {
-            let mut with_prefix = vec![Stroke::EMPTY];
-            with_prefix.extend_from_slice(strokes);
-            if let Some(m) = self.lookup_with_suffix(&with_prefix, suffixes) {
-                return Some(m);
+    #[inline]
+    fn lookup_in_buf(
+        &mut self,
+        max_len: usize,
+        has_prefix: bool,
+        last_finished: bool,
+        buf: &mut [Stroke],
+        off: usize,
+        end: usize,
+        suffixes: &[(Stroke, String)],
+    ) -> Option<String> {
+        let cand_len = end - off;
+        if has_prefix && cand_len < max_len && last_finished {
+            let saved = buf[off - 1];
+            buf[off - 1] = Stroke::EMPTY;
+            let hit = self.lookup_slice_with_suffix(max_len, &mut buf[off - 1..end], suffixes);
+            buf[off - 1] = saved;
+            if hit.is_some() {
+                return hit;
             }
         }
-        if strokes.len() <= max_len {
-            return self.lookup_with_suffix(strokes, suffixes);
+        if cand_len <= max_len {
+            return self.lookup_slice_with_suffix(max_len, &mut buf[off..end], suffixes);
         }
         None
     }
 
     fn translate_stroke(&mut self, stroke: Stroke) {
         let max_len = self.dictionary.longest_key();
-        let finished = Self::previous_word_is_finished(&self.state.translations);
-        let mapping = self.lookup_with_prefix(max_len, finished, &[stroke], &[]);
+        let has_prefix = self.dictionary.has_prefix();
+        let finished = Self::previous_word_is_finished(self.state.translations());
+        let mut single = [Stroke::EMPTY, stroke];
+        let mapping = self.lookup_in_buf(max_len, has_prefix, finished, &mut single, 1, 2, &[]);
         if let Some(m) = macro_for(mapping.as_deref(), stroke) {
             self.run_macro(m, stroke);
             return;
         }
-        let t = match self.find_longest_match(2, max_len, stroke, false) {
+        let t = match self.find_longest_match(2, max_len, has_prefix, stroke, false) {
             Some(t) => t,
             None => match mapping {
-                Some(m) => Translation::new(vec![stroke], Some(m)),
-                None => self.find_longest_match(1, max_len, stroke, true).unwrap_or_else(|| Translation::new(vec![stroke], None)),
+                Some(m) => Translation::new([stroke], Some(m)),
+                None => self.find_longest_match(1, max_len, has_prefix, stroke, true).unwrap_or_else(|| Translation::new([stroke], None)),
             },
         };
         self.translate_translation(t);
@@ -366,7 +494,7 @@ impl Translator {
         t.made_by = self.id;
         t.toggled = std::mem::take(&mut self.toggled);
         self.undo(t.replaced.len());
-        self.do_(vec![t]);
+        self.do_one(t);
     }
 
     fn untranslate_translation(&mut self, t: &Translation) {
@@ -377,7 +505,7 @@ impl Translator {
     /// Takes back the latest `count` translations.
     fn undo(&mut self, count: usize) {
         for _ in 0..count {
-            let popped = self.state.translations.pop().expect("undo past the start of history");
+            let popped = self.state.pop().expect("undo past the start of history");
             if self.to_do > 0 {
                 self.to_do -= 1;
             } else {
@@ -386,46 +514,86 @@ impl Translator {
         }
     }
 
-    fn do_(&mut self, translations: Vec<Translation>) {
-        self.to_do += translations.len();
-        self.state.translations.extend(translations);
+    #[inline]
+    fn do_one(&mut self, translation: Translation) {
+        self.to_do += 1;
+        self.state.push(translation);
     }
 
-    fn find_longest_match(&mut self, min_len: usize, max_len: usize, stroke: Stroke, with_suffixes: bool) -> Option<Translation> {
-        let suffixes = if with_suffixes {
-            let s = self.involved_suffixes(stroke);
-            if s.is_empty() {
+    fn do_(&mut self, translations: Vec<Translation>) {
+        self.to_do += translations.len();
+        self.state.extend(translations);
+    }
+
+    fn find_longest_match(&mut self, min_len: usize, max_len: usize, has_prefix: bool, stroke: Stroke, with_suffixes: bool) -> Option<Translation> {
+        let (slen, sitems) = if with_suffixes {
+            let s = self.involved_suffixes(stroke, max_len);
+            if s.0 == 0 {
                 return None;
             }
             s
         } else {
-            Vec::new()
+            (0, Default::default())
         };
+        let suffixes = &sitems[..slen];
         // How many of the latest translations the new stroke can join.
-        let mut num_strokes = 1;
-        let mut count = 0;
-        for t in self.state.translations.iter().rev() {
-            num_strokes += t.len();
-            if num_strokes > max_len {
+        let mut total_strokes = 1usize;
+        let mut count = 0usize;
+        for t in self.state.translations().iter().rev() {
+            let next = total_strokes + t.len();
+            if next > max_len {
                 break;
             }
+            total_strokes = next;
             count += 1;
         }
-        let len = self.state.translations.len();
+        if total_strokes < min_len {
+            return None;
+        }
+        let len = self.state.len();
         let start = len - count;
+
+        // Assemble the joinable strokes once into a stack buffer (slot 0 is
+        // reserved for the optional `/WORD` prefix `Stroke::EMPTY`), so every
+        // candidate length is a zero-allocation slice.
+        const STACK_CAP: usize = 32;
+        let need_buf = total_strokes + 1;
+        let need_off = count + 1;
+        let mut stack_buf = [Stroke::EMPTY; STACK_CAP];
+        let mut stack_off = [0usize; STACK_CAP];
+        let mut heap_buf: Vec<Stroke>;
+        let mut heap_off: Vec<usize>;
+        let (buf, offsets): (&mut [Stroke], &mut [usize]) = if need_buf <= STACK_CAP && need_off <= STACK_CAP {
+            (&mut stack_buf[..need_buf], &mut stack_off[..need_off])
+        } else {
+            heap_buf = vec![Stroke::EMPTY; need_buf];
+            heap_off = vec![0usize; need_off];
+            (&mut heap_buf[..], &mut heap_off[..])
+        };
+        let mut pos = 1usize;
+        for (k, t) in self.state.translations()[start..len].iter().enumerate() {
+            offsets[k] = pos;
+            let n = t.strokes.len();
+            buf[pos..pos + n].copy_from_slice(&t.strokes);
+            pos += n;
+        }
+        offsets[count] = pos;
+        buf[pos] = stroke;
+        let end = pos + 1;
+
         // The history is only copied for the candidate that matches.
-        for i in start..=len {
-            let mut strokes: Vec<Stroke> = self.state.translations[i..].iter().flat_map(|t| t.strokes.iter().copied()).collect();
-            strokes.push(stroke);
-            if strokes.len() < min_len {
+        for k in 0..=count {
+            let off = offsets[k];
+            if end - off < min_len {
                 continue;
             }
+            let i = start + k;
             // Plover passes only the joinable translations before this
             // candidate, so the longest candidate counts as a word start.
-            let finished = Self::previous_word_is_finished(&self.state.translations[start..i]);
-            if let Some(m) = self.lookup_with_prefix(max_len, finished, &strokes, &suffixes) {
-                let mut t = Translation::new(strokes, Some(m));
-                t.replaced = self.state.translations[i..].to_vec();
+            let finished = Self::previous_word_is_finished(&self.state.translations()[start..i]);
+            if let Some(m) = self.lookup_in_buf(max_len, has_prefix, finished, buf, off, end, suffixes) {
+                let mut t = Translation::new(&buf[off..end], Some(m));
+                t.replaced = self.state.translations()[i..].to_vec();
                 return Some(t);
             }
         }
@@ -438,17 +606,17 @@ impl Translator {
         match m {
             Macro::Undo => self.macro_undo(stroke),
             Macro::RepeatLastStroke => {
-                if let Some(last) = self.state.translations.last().and_then(|t| t.strokes.last()).copied() {
+                if let Some(last) = self.state.translations().last().and_then(|t| t.strokes.last()).copied() {
                     self.dictionary.restart_stroke();
                     self.translate_stroke(last);
                 }
             }
             Macro::RepeatLastTranslation(count) => {
-                if count == 0 || self.state.translations.is_empty() {
+                if count == 0 || self.state.is_empty() {
                     return;
                 }
-                let start = self.state.translations.len().saturating_sub(count);
-                let repeated: Vec<Translation> = self.state.translations[start..]
+                let start = self.state.len().saturating_sub(count);
+                let repeated: Vec<Translation> = self.state.translations()[start..]
                     .iter()
                     .map(|t| Translation::new(t.strokes.clone(), t.english.clone()))
                     .collect();
@@ -457,40 +625,39 @@ impl Translator {
                 }
             }
             Macro::RepeatLastWord(count) => {
-                if count == 0 || self.state.translations.is_empty() {
+                if count == 0 || self.state.is_empty() {
                     return;
                 }
-                let words = RetroFormatter::new(&self.state.translations).last_words(count, false);
+                let words = RetroFormatter::new(self.state.translations()).last_words(count, false);
                 for word in words {
-                    self.translate_translation(Translation::new(vec![stroke], Some(word)));
+                    self.translate_translation(Translation::new([stroke], Some(word)));
                 }
             }
             Macro::RepeatLastFragment(count) => {
-                if count == 0 || self.state.translations.is_empty() {
+                if count == 0 || self.state.is_empty() {
                     return;
                 }
-                let fragments = RetroFormatter::new(&self.state.translations).last_n_fragments(count);
+                let fragments = RetroFormatter::new(self.state.translations()).last_n_fragments(count);
                 for fragment in fragments {
-                    self.translate_translation(Translation::new(vec![stroke], Some(fragment)));
+                    self.translate_translation(Translation::new([stroke], Some(fragment)));
                 }
             }
             Macro::RepeatLastCharacter(count) => {
-                if count == 0 || self.state.translations.is_empty() {
+                if count == 0 || self.state.is_empty() {
                     return;
                 }
-                let text = RetroFormatter::new(&self.state.translations).last_text(count);
-                self.translate_translation(Translation::new(vec![stroke], Some(text)));
+                let text = RetroFormatter::new(self.state.translations()).last_text(count);
+                self.translate_translation(Translation::new([stroke], Some(text)));
             }
             Macro::RetroToggleAsterisk => {
-                let Some(t) = self.state.translations.last().cloned() else { return };
+                let Some(t) = self.state.translations().last().cloned() else { return };
                 self.untranslate_translation(&t);
                 // Undoing what comes next takes these strokes back too.
                 self.toggled.extend(t.toggled);
                 self.toggled.push(t.made_by);
                 let last = *t.strokes.last().unwrap();
-                let star = Stroke::from_keys(["*"]);
                 self.dictionary.restart_stroke();
-                self.translate_stroke(Stroke::from_bits(last.bits() ^ star.bits()));
+                self.translate_stroke(Stroke::from_bits(last.bits() ^ Stroke::STAR.bits()));
             }
             Macro::RetroDeleteSpace => self.macro_delete_space(stroke),
             Macro::RetroInsertSpace => self.macro_insert_space(stroke),
@@ -502,9 +669,9 @@ impl Translator {
         let mut undid = std::mem::take(&mut self.toggled);
         // Plover walks the history with a reversed() iterator while it
         // changes; this follows the same indexes.
-        let mut index = self.state.translations.len() as isize - 1;
-        while index >= 0 && (index as usize) < self.state.translations.len() {
-            let t = self.state.translations[index as usize].clone();
+        let mut index = self.state.len() as isize - 1;
+        while index >= 0 && (index as usize) < self.state.len() {
+            let t = self.state.translations()[index as usize].clone();
             self.untranslate_translation(&t);
             undid.push(t.made_by);
             undid.extend_from_slice(&t.toggled);
@@ -517,15 +684,15 @@ impl Translator {
         self.undid = Some(undid);
         // Nothing left to undo: delete the last word instead, without
         // keeping it in the history.
-        self.flush(vec![Translation::new(vec![stroke], Some(BACK_STRING.into()))]);
+        self.flush(vec![Translation::new([stroke], Some(BACK_STRING.into()))]);
     }
 
     fn macro_delete_space(&mut self, stroke: Stroke) {
-        let n = self.state.translations.len();
+        let n = self.state.len();
         if n < 2 {
             return;
         }
-        let replaced = self.state.translations[n - 2..].to_vec();
+        let replaced = self.state.translations()[n - 2..].to_vec();
         if replaced[1].is_retrospective_command {
             return;
         }
@@ -541,7 +708,7 @@ impl Translator {
             }
         }
         if english.len() > 1 {
-            let mut t = Translation::new(vec![stroke], Some(english.join("{^~|^}")));
+            let mut t = Translation::new([stroke], Some(english.join("{^~|^}")));
             t.replaced = replaced;
             t.is_retrospective_command = true;
             self.translate_translation(t);
@@ -549,7 +716,7 @@ impl Translator {
     }
 
     fn macro_insert_space(&mut self, stroke: Stroke) {
-        let Some(replaced) = self.state.translations.last().cloned() else { return };
+        let Some(replaced) = self.state.translations().last().cloned() else { return };
         if replaced.is_retrospective_command {
             return;
         }
@@ -562,7 +729,7 @@ impl Translator {
         if !english.is_empty() {
             let last = self.lookup(&[lookup_stroke], true).filter(|e| !e.is_empty()).unwrap_or_else(|| self.notation.write(lookup_stroke));
             english.push(last);
-            let mut t = Translation::new(vec![stroke], Some(english.join(" ")));
+            let mut t = Translation::new([stroke], Some(english.join(" ")));
             t.replaced = vec![replaced];
             t.is_retrospective_command = true;
             self.translate_translation(t);

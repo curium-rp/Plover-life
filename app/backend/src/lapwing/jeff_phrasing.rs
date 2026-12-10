@@ -6,7 +6,7 @@
 //! `SWR-RPBGT` is "I become a". This file is the lookup rules.
 
 
-use super::{letters, list, pairs, Stroke};
+use super::{list, pairs, Stroke};
 use crate::json::Value;
 
 /// A value in the tables: a text, a (word, verb form) pair, or a map keyed
@@ -22,7 +22,8 @@ enum Node {
 struct Starter {
     word: String,
     form: Option<String>,
-    valid_enders: Option<Vec<String>>,
+    /// Sorted `ender_bits` allowed for this starter (if restricted).
+    valid_ender_bits: Option<Vec<u32>>,
 }
 
 #[derive(Debug)]
@@ -37,14 +38,20 @@ pub(crate) struct Tables {
     non_phrase_bits: Vec<u32>,
     /// Any `non_phrase_strokes` entry that did not parse as a canonical stroke.
     non_phrase_raw: Vec<String>,
-    starters: Vec<(String, Starter)>,
-    /// Short-form starters: they become the middle word.
-    simple_starters: Vec<(String, Node)>,
-    simple_pronouns: Vec<(String, Starter)>,
-    simple_structures: Vec<(String, Structure)>,
-    structure_exceptions: Vec<(String, Structure)>,
-    structures: Vec<(String, Structure)>,
-    middles: Vec<(String, Node)>,
+    /// Sorted `(bits, Starter)` by `LEFT` mask.
+    starters: Vec<(u32, Starter)>,
+    /// Sorted `(bits, Node)` by `LEFT | V1` mask.
+    simple_starters: Vec<(u32, Node)>,
+    /// Sorted `(bits, Starter)` by `STAR | V2` mask.
+    simple_pronouns: Vec<(u32, Starter)>,
+    /// Sorted `(bits, Structure)` by `BIT_F` mask.
+    simple_structures: Vec<(u32, Structure)>,
+    /// Sorted `(bits, Structure)` by `LEFT | V1 | STAR | V2 | F` mask.
+    structure_exceptions: Vec<(u32, Structure)>,
+    /// Sorted `(bits, Structure)` by `STAR | V2 | F` mask.
+    structures: Vec<(u32, Structure)>,
+    /// Sorted `(bits, Node)` by `V1 | STAR` mask.
+    middles: Vec<(u32, Node)>,
     /// Ender stroke → (tense, verb forms).
     enders: Vec<(String, (String, Node))>,
     /// Sorted `(ender_bits, index in enders)` for zero-alloc binary search.
@@ -52,9 +59,21 @@ pub(crate) struct Tables {
 }
 
 const BIT_HASH: u32 = 1 << 0;
+const MASK_LEFT: u32 = 0b111_1111 << 1; // S- T- K- P- W- H- R-
+const MASK_V1: u32 = 0b11 << 8; // A- O-
 const BIT_STAR: u32 = 1 << 10;
+const MASK_V2: u32 = 0b11 << 11; // -E -U
 const BIT_F: u32 = 1 << 13;
 const MASK_ENDER: u32 = 0b1_1111_1111 << 14; // -R -P -B -L -G -T -S -D -Z
+
+const LEFT: [&str; 7] = ["S-", "T-", "K-", "P-", "W-", "H-", "R-"];
+const SHORT_LEFT: [&str; 9] = ["S-", "T-", "K-", "P-", "W-", "H-", "R-", "A-", "O-"];
+const SIMPLE_PRONOUN_KEYS: [&str; 3] = ["*", "-E", "-U"];
+const SIMPLE_STRUCT_KEYS: [&str; 1] = ["-F"];
+const MIDDLE_KEYS: [&str; 3] = ["A-", "O-", "*"];
+const STRUCT_KEYS: [&str; 4] = ["*", "-E", "-U", "-F"];
+const EXC_KEYS: [&str; 13] = ["S-", "T-", "K-", "P-", "W-", "H-", "R-", "A-", "O-", "*", "-E", "-U", "-F"];
+const ENDER: [&str; 9] = ["-R", "-P", "-B", "-L", "-G", "-T", "-S", "-D", "-Z"];
 
 fn side_stroke(text: &str, side: &[&'static str]) -> Option<Stroke> {
     let mut rest = text;
@@ -75,14 +94,24 @@ pub(crate) fn read(v: &Value) -> Result<Tables, String> {
     };
     let starter = |s: &Value| -> Result<Starter, String> {
         let text = |k: &str| s.get(k).and_then(Value::as_str).map(str::to_owned);
-        let valid_enders = match s.get("valid_enders") {
+        let valid_ender_bits = match s.get("valid_enders") {
             None | Some(Value::Null) => None,
             // The name of a list in the tables.
-            Some(Value::String(name)) => Some(texts(name)?),
-            Some(Value::Array(items)) => Some(items.iter().filter_map(|i| i.as_str().map(str::to_owned)).collect()),
+            Some(Value::String(name)) => {
+                let mut bits: Vec<u32> = texts(name)?.iter().filter_map(|k| side_stroke(k, &ENDER).map(Stroke::bits)).collect();
+                bits.sort_unstable();
+                bits.dedup();
+                Some(bits)
+            }
+            Some(Value::Array(items)) => {
+                let mut bits: Vec<u32> = items.iter().filter_map(|i| i.as_str().and_then(|k| side_stroke(k, &ENDER)).map(Stroke::bits)).collect();
+                bits.sort_unstable();
+                bits.dedup();
+                Some(bits)
+            }
             Some(_) => return Err("valid_enders: a list or its name".into()),
         };
-        Ok(Starter { word: text("word").ok_or("a starter has a word")?, form: text("form"), valid_enders })
+        Ok(Starter { word: text("word").ok_or("a starter has a word")?, form: text("form"), valid_ender_bits })
     };
     let structure = |s: &Value| -> Result<Structure, String> {
         Ok(Structure {
@@ -117,20 +146,32 @@ pub(crate) fn read(v: &Value) -> Result<Tables, String> {
     Ok(Tables {
         non_phrase_bits,
         non_phrase_raw,
-        starters: rows(&v, "starters", starter)?,
-        simple_starters: rows(&v, "simple_starters", node)?,
-        simple_pronouns: rows(&v, "simple_pronouns", starter)?,
-        simple_structures: rows(&v, "simple_structures", structure)?,
-        structure_exceptions: rows(&v, "structure_exceptions", structure)?,
-        structures: rows(&v, "structures", structure)?,
-        middles: rows(&v, "middles", node)?,
+        starters: bit_rows(&v, "starters", &LEFT, starter)?,
+        simple_starters: bit_rows(&v, "simple_starters", &SHORT_LEFT, node)?,
+        simple_pronouns: bit_rows(&v, "simple_pronouns", &SIMPLE_PRONOUN_KEYS, starter)?,
+        simple_structures: bit_rows(&v, "simple_structures", &SIMPLE_STRUCT_KEYS, structure)?,
+        structure_exceptions: bit_rows(&v, "structure_exceptions", &EXC_KEYS, structure)?,
+        structures: bit_rows(&v, "structures", &STRUCT_KEYS, structure)?,
+        middles: bit_rows(&v, "middles", &MIDDLE_KEYS, node)?,
         enders,
         ender_bits,
     })
 }
 
-fn rows<T>(v: &Value, key: &str, f: impl Fn(&Value) -> Result<T, String>) -> Result<Vec<(String, T)>, String> {
-    pairs(v, key)?.iter().map(|(k, v)| Ok((k.clone(), f(v)?))).collect()
+fn bit_rows<T>(v: &Value, key: &str, keys: &[&'static str], f: impl Fn(&Value) -> Result<T, String>) -> Result<Vec<(u32, T)>, String> {
+    let mut out = Vec::new();
+    for (k, val) in pairs(v, key)? {
+        let parsed = f(val)?;
+        if let Some(stroke) = side_stroke(k, keys) {
+            let b = stroke.bits();
+            // Keep first entry on duplicate bitmask, matching `Vec::iter().find`.
+            if !out.iter().any(|&(eb, _)| eb == b) {
+                out.push((b, parsed));
+            }
+        }
+    }
+    out.sort_unstable_by_key(|&(b, _)| b);
+    Ok(out)
 }
 
 fn node(v: &Value) -> Result<Node, String> {
@@ -142,8 +183,9 @@ fn node(v: &Value) -> Result<Node, String> {
     })
 }
 
-fn find<'a, T>(table: &'a [(String, T)], key: &str) -> Option<&'a T> {
-    table.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+#[inline]
+fn find_bits<T>(table: &[(u32, T)], bits: u32) -> Option<&T> {
+    table.binary_search_by_key(&bits, |&(b, _)| b).ok().map(|i| &table[i].1)
 }
 
 fn map_get<'a>(map: &'a [(Option<String>, Node)], key: Option<&str>) -> Option<&'a Node> {
@@ -177,9 +219,6 @@ fn lookup_data<'a>(node: &'a Node, keys: &[&str]) -> Option<&'a Node> {
     keys.iter().try_fold(node, |node, key| lookup_one(Some(node), key))
 }
 
-const LEFT: [&str; 7] = ["S-", "T-", "K-", "P-", "W-", "H-", "R-"];
-const ENDER: [&str; 9] = ["-R", "-P", "-B", "-L", "-G", "-T", "-S", "-D", "-Z"];
-
 pub(crate) fn lookup_in(t: &Tables, stroke: Stroke) -> Option<String> {
     let bits = stroke.bits();
     // The Python regex only matches from the start, so a stroke with `#`
@@ -190,33 +229,29 @@ pub(crate) fn lookup_in(t: &Tables, stroke: Stroke) -> Option<String> {
     if t.non_phrase_bits.binary_search(&bits).is_ok() {
         return None;
     }
-    let ender_pos = t.ender_bits.binary_search_by_key(&(bits & MASK_ENDER), |&(b, _)| b).ok()?;
+    let ender_mask = bits & MASK_ENDER;
+    let ender_pos = t.ender_bits.binary_search_by_key(&ender_mask, |&(b, _)| b).ok()?;
     if !t.non_phrase_raw.is_empty() && t.non_phrase_raw.contains(&stroke.to_outline()) {
         return None;
     }
-    let (ender_key, (tense, verb)) = &t.enders[t.ender_bits[ender_pos].1];
-
-    let starter_key = letters(stroke, &LEFT);
-    let v1 = letters(stroke, &["A-", "O-"]);
-    let star = if bits & BIT_STAR != 0 { "*" } else { "" };
-    let v2 = letters(stroke, &["-E", "-U"]);
-    let f = if bits & BIT_F != 0 { "F" } else { "" };
+    let (_, (tense, verb)) = &t.enders[t.ender_bits[ender_pos].1];
 
     // Short form first: a simple starter with a pronoun on the vowels.
-    let simple = find(&t.simple_starters, &format!("{starter_key}{v1}")).zip(find(&t.simple_pronouns, &format!("{star}{v2}")));
+    let simple = find_bits(&t.simple_starters, bits & (MASK_LEFT | MASK_V1))
+        .zip(find_bits(&t.simple_pronouns, bits & (BIT_STAR | MASK_V2)));
     let (starter, middle, structure) = match simple {
-        Some((middle, pronoun)) => (pronoun, middle, find(&t.simple_structures, f)?),
+        Some((middle, pronoun)) => (pronoun, middle, find_bits(&t.simple_structures, bits & BIT_F)?),
         None => {
-            let starter = find(&t.starters, &starter_key)?;
-            if let Some(valid) = &starter.valid_enders
-                && !valid.contains(ender_key)
+            let starter = find_bits(&t.starters, bits & MASK_LEFT)?;
+            if let Some(valid) = &starter.valid_ender_bits
+                && valid.binary_search(&ender_mask).is_err()
             {
                 return None;
             }
-            let middle = find(&t.middles, &format!("{v1}{star}"))?;
-            let structure = find(&t.structure_exceptions, &format!("{starter_key}{v1}{star}{v2}{f}"))
-                .or_else(|| find(&t.structure_exceptions, &format!("{v1}{star}{v2}{f}")))
-                .or_else(|| find(&t.structures, &format!("{star}{v2}{f}")))?;
+            let middle = find_bits(&t.middles, bits & (MASK_V1 | BIT_STAR))?;
+            let structure = find_bits(&t.structure_exceptions, bits & (MASK_LEFT | MASK_V1 | BIT_STAR | MASK_V2 | BIT_F))
+                .or_else(|| find_bits(&t.structure_exceptions, bits & (MASK_V1 | BIT_STAR | MASK_V2 | BIT_F)))
+                .or_else(|| find_bits(&t.structures, bits & (BIT_STAR | MASK_V2 | BIT_F)))?;
             (starter, middle, structure)
         }
     };
@@ -230,35 +265,54 @@ pub(crate) fn lookup_in(t: &Tables, stroke: Stroke) -> Option<String> {
     {
         verb_form = form;
     }
-    let Some(Node::Text(format)) = lookup_data(&structure.format, &[tense, &format!("{original_form}-{verb_form}")]) else {
+    let form_pair_len = original_form.len() + 1 + verb_form.len();
+    let mut pair_buf = [0u8; 64];
+    let form_pair_owned: String;
+    let form_pair: &str = if form_pair_len <= pair_buf.len() {
+        pair_buf[..original_form.len()].copy_from_slice(original_form.as_bytes());
+        pair_buf[original_form.len()] = b'-';
+        pair_buf[original_form.len() + 1..form_pair_len].copy_from_slice(verb_form.as_bytes());
+        std::str::from_utf8(&pair_buf[..form_pair_len]).unwrap()
+    } else {
+        form_pair_owned = format!("{original_form}-{verb_form}");
+        &form_pair_owned
+    };
+    let Some(Node::Text(format)) = lookup_data(&structure.format, &[tense, form_pair]) else {
         return None;
     };
-    let middle_phrase = format.replacen('*', middle_word, 1).replace('!', &starter.word);
 
     if let Some(form) = &structure.verb_update {
         verb_form = form;
     }
     let Some(Node::Text(ending)) = lookup_data(verb, &[verb_form]) else { return None };
-    Some(middle_phrase + ending)
+
+    // Build `format.replacen('*', middle_word, 1).replace('!', &starter.word) + ending` in one pass.
+    let mut out = String::with_capacity(format.len() + middle_word.len() + starter.word.len() + ending.len());
+    let mut replaced_star = false;
+    for ch in format.chars() {
+        if ch == '*' && !replaced_star {
+            replaced_star = true;
+            for mc in middle_word.chars() {
+                if mc == '!' {
+                    out.push_str(&starter.word);
+                } else {
+                    out.push(mc);
+                }
+            }
+        } else if ch == '!' {
+            out.push_str(&starter.word);
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push_str(ending);
+    Some(out)
 }
 
 /// Every stroke that can write something: each starter (or short-form
 /// starter) with any vowels, star and `-F`, and each ender.
 pub(super) fn strokes(t: &Tables) -> Vec<Stroke> {
-    let keys = |text: &str, side: &[&'static str]| -> Option<Stroke> {
-        let mut rest = text;
-        let mut s = Stroke::EMPTY;
-        for key in side {
-            let letter = key.trim_matches('-');
-            if let Some(after) = rest.strip_prefix(letter) {
-                s = s.with(key);
-                rest = after;
-            }
-        }
-        rest.is_empty().then_some(s)
-    };
-    const SHORT: [&str; 9] = ["S-", "T-", "K-", "P-", "W-", "H-", "R-", "A-", "O-"];
-    let enders: Vec<Stroke> = t.enders.iter().filter_map(|(k, _)| keys(k, &ENDER)).collect();
+    let enders: Vec<Stroke> = t.ender_bits.iter().map(|&(b, _)| Stroke::from_bits(b)).collect();
     let mut all = Vec::new();
     let mut each = |first: Stroke, middle: &[&'static str]| {
         for bits in 0u32..1 << middle.len() {
@@ -266,11 +320,11 @@ pub(super) fn strokes(t: &Tables) -> Vec<Stroke> {
             all.extend(enders.iter().map(|e| s.union(*e)));
         }
     };
-    for first in t.starters.iter().filter_map(|(k, _)| keys(k, &LEFT)) {
-        each(first, &["A-", "O-", "*", "-E", "-U", "-F"]);
+    for &(first, _) in &t.starters {
+        each(Stroke::from_bits(first), &["A-", "O-", "*", "-E", "-U", "-F"]);
     }
-    for first in t.simple_starters.iter().filter_map(|(k, _)| keys(k, &SHORT)) {
-        each(first, &["*", "-E", "-U", "-F"]);
+    for &(first, _) in &t.simple_starters {
+        each(Stroke::from_bits(first), &["*", "-E", "-U", "-F"]);
     }
     all.sort_by_key(|s| s.bits());
     all.dedup();

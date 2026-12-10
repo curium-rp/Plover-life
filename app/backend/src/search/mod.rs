@@ -13,7 +13,6 @@
 //! `{plover:deleted}` entries are left out.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
 
 pub mod index;
 pub mod phrase;
@@ -27,7 +26,7 @@ pub use rank::Preference;
 pub use recipe::{advanced, advanced_with_mode, Advanced};
 pub use route::Retired;
 
-use crate::dictionary::{Dictionary, DictionaryStack, Notation, Outline, DELETED};
+use crate::dictionary::{Dictionary, DictionaryStack, FastBuildHasher, FastMap, Notation, Outline, DELETED};
 use crate::labels::{self, Part};
 use crate::stroke::Stroke;
 
@@ -399,7 +398,7 @@ pub fn search_with_options(
     let raw_query = query.contains(['{', '}']);
 
     // (translation, (place in the stack, outline, dictionary)) by translation, with its best match.
-    let mut groups: HashMap<&str, (Match, Vec<(usize, &[Stroke], &str)>)> = HashMap::new();
+    let mut groups: FastMap<&str, (Match, Vec<(usize, &[Stroke], &str)>)> = FastMap::with_hasher(FastBuildHasher);
     for (n, &(dict, name)) in dicts.iter().enumerate() {
         for (outline, translation) in dict.entries().into_iter().flatten() {
             if translation.eq_ignore_ascii_case(DELETED) {

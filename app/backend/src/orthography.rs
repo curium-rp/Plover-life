@@ -2,11 +2,13 @@
 //! `narrating`). Ported from Plover's `orthography.py`; the rules are
 //! Plover's English rules, used by both Plover and Lapwing theory.
 
-use std::collections::HashMap;
+use std::borrow::Borrow;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::Mutex;
 
+use crate::dictionary::{FastBuildHasher, FastMap};
 use crate::regex::{Flags, Regex};
 
 /// Plover's `ORTHOGRAPHY_RULES` (english_stenotype.py), verbatim: (pattern, replacement).
@@ -231,12 +233,77 @@ pub struct Orthography {
 /// How many results the cache keeps before it starts over.
 const CACHE_SIZE: usize = 8192;
 
-/// `add_suffix` results by `word\0suffix`. Trying every rule is the slowest
-/// part of a stroke (dozens of regexes), and writers reuse the same words, so
-/// a result is worked out once. `add_suffix` depends only on its arguments
-/// and the word list, so cached and fresh results are always the same.
-#[derive(Default)]
-struct Cache(Mutex<HashMap<String, String>>);
+trait PairRef {
+    fn pair(&self) -> (&str, &str);
+}
+
+#[derive(Clone, Debug)]
+struct PairKey(String, String);
+
+impl PairRef for PairKey {
+    #[inline]
+    fn pair(&self) -> (&str, &str) {
+        (&self.0, &self.1)
+    }
+}
+
+impl PairRef for (&str, &str) {
+    #[inline]
+    fn pair(&self) -> (&str, &str) {
+        *self
+    }
+}
+
+impl<'a> Borrow<dyn PairRef + 'a> for PairKey {
+    #[inline]
+    fn borrow(&self) -> &(dyn PairRef + 'a) {
+        self
+    }
+}
+
+impl PartialEq for PairKey {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0 && self.1 == other.1
+    }
+}
+
+impl Eq for PairKey {}
+
+impl Hash for PairKey {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+        self.1.hash(state);
+    }
+}
+
+impl PartialEq for dyn PairRef + '_ {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.pair() == other.pair()
+    }
+}
+
+impl Eq for dyn PairRef + '_ {}
+
+impl Hash for dyn PairRef + '_ {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let (a, b) = self.pair();
+        a.hash(state);
+        b.hash(state);
+    }
+}
+
+/// `add_suffix` results by `(word, suffix)` with zero-allocation lookups on hit.
+struct Cache(Mutex<FastMap<PairKey, String>>);
+
+impl Default for Cache {
+    fn default() -> Self {
+        Cache(Mutex::new(FastMap::with_hasher(FastBuildHasher)))
+    }
+}
 
 impl Clone for Cache {
     fn clone(&self) -> Self {
@@ -299,6 +366,15 @@ impl Orthography {
     }
 
     fn candidates(&self, word: &str, suffix: &str, check: impl Fn(&str) -> bool) -> Vec<String> {
+        if self.prefilter && !word.contains('\n') && !suffix.contains('\n') && !word.contains(" ^ ") && !suffix.contains(" ^ ") {
+            let mut out = Vec::new();
+            match_english_rules(word, suffix, |c| {
+                if check(&c) {
+                    out.push(c);
+                }
+            });
+            return out;
+        }
         let joined = format!("{word} ^ {suffix}");
         let input: Vec<char> = joined.chars().collect();
         // With one " ^ " in the text, a rule's " \^ " can only match the
@@ -316,13 +392,21 @@ impl Orthography {
             .collect()
     }
 
+    /// All orthography rule spellings for `word` + `suffix` (without consulting
+    /// the word list), used by Advanced Search's 3-tier `ruled` check.
+    pub fn rule_spellings(&self, word: &str, suffix: &str) -> Vec<String> {
+        self.candidates(word, suffix, |_| true)
+    }
+
     fn add_suffix_word(&self, word: &str, suffix: &str) -> String {
         let known = |w: &str| self.words.get(w).is_some();
         let mut candidates = Vec::new();
         if let Some((_, alias)) = ALIASES.iter().find(|(s, _)| *s == suffix) {
             candidates.extend(self.candidates(word, alias, known));
         }
-        let simple = format!("{word}{suffix}");
+        let mut simple = String::with_capacity(word.len() + suffix.len());
+        simple.push_str(word);
+        simple.push_str(suffix);
         if known(&simple) {
             candidates.push(simple.clone());
         }
@@ -341,8 +425,8 @@ impl Orthography {
     /// Adds `suffix` to `word`. Only the suffix's first word takes part:
     /// `add_suffix("go", "ing to")` is `going to`.
     pub fn add_suffix(&self, word: &str, suffix: &str) -> String {
-        let key = format!("{word}\0{suffix}");
-        if let Some(hit) = self.cache.0.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        let lookup: &(dyn PairRef + '_) = &(word, suffix);
+        if let Some(hit) = self.cache.0.lock().unwrap_or_else(|e| e.into_inner()).get(lookup) {
             return hit.clone();
         }
         let result = self.add_suffix_uncached(word, suffix);
@@ -350,7 +434,7 @@ impl Orthography {
         if cache.len() >= CACHE_SIZE {
             cache.clear();
         }
-        cache.insert(key, result.clone());
+        cache.insert(PairKey(word.to_owned(), suffix.to_owned()), result.clone());
         result
     }
 
@@ -358,6 +442,440 @@ impl Orthography {
         match suffix.split_once(' ') {
             Some((first, rest)) => format!("{} {rest}", self.add_suffix_word(word, first)),
             None => self.add_suffix_word(word, suffix),
+        }
+    }
+}
+
+#[inline]
+fn strip_suffix_ci<'a>(s: &'a str, pat: &str) -> Option<&'a str> {
+    let n = pat.len();
+    if s.len() >= n && s.is_char_boundary(s.len() - n) && s.as_bytes()[s.len() - n..].eq_ignore_ascii_case(pat.as_bytes()) {
+        Some(&s[..s.len() - n])
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn strip_prefix_ci<'a>(s: &'a str, pat: &str) -> Option<&'a str> {
+    let n = pat.len();
+    if s.len() >= n && s.is_char_boundary(n) && s.as_bytes()[..n].eq_ignore_ascii_case(pat.as_bytes()) {
+        Some(&s[n..])
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn prev_ascii_byte(s: &str) -> Option<(&str, u8)> {
+    let b = *s.as_bytes().last()?;
+    if b.is_ascii() {
+        Some((&s[..s.len() - 1], b.to_ascii_lowercase()))
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn cat2(a: &str, b: &str) -> String {
+    let mut s = String::with_capacity(a.len() + b.len());
+    s.push_str(a);
+    s.push_str(b);
+    s
+}
+
+#[inline]
+fn cat3(a: &str, b: &str, c: &str) -> String {
+    let mut s = String::with_capacity(a.len() + b.len() + c.len());
+    s.push_str(a);
+    s.push_str(b);
+    s.push_str(c);
+    s
+}
+
+#[inline]
+fn is_vowel_b(b: u8) -> bool {
+    matches!(b, b'a' | b'e' | b'i' | b'o' | b'u')
+}
+
+#[inline]
+fn is_cons_no_y(b: u8) -> bool {
+    matches!(b, b'b'..=b'z') && !matches!(b, b'e' | b'i' | b'o' | b'u' | b'y')
+}
+
+#[inline]
+fn is_cons_with_u(b: u8) -> bool {
+    matches!(b, b'b'..=b'z') && !matches!(b, b'e' | b'i' | b'o' | b'y')
+}
+
+#[inline]
+fn is_ify_tail(s: &str) -> bool {
+    s.eq_ignore_ascii_case("y")
+        || s.eq_ignore_ascii_case("ying")
+        || s.eq_ignore_ascii_case("ied")
+        || s.eq_ignore_ascii_case("ies")
+        || s.eq_ignore_ascii_case("ication")
+        || s.eq_ignore_ascii_case("ications")
+}
+
+#[inline]
+fn is_iz_base(s: &str) -> bool {
+    s.eq_ignore_ascii_case("e")
+        || s.eq_ignore_ascii_case("es")
+        || s.eq_ignore_ascii_case("ing")
+        || s.eq_ignore_ascii_case("ed")
+        || s.eq_ignore_ascii_case("er")
+        || s.eq_ignore_ascii_case("ers")
+        || s.eq_ignore_ascii_case("ation")
+        || s.eq_ignore_ascii_case("ations")
+}
+
+#[inline]
+fn is_iz_able(s: &str) -> bool {
+    is_iz_base(s) || s.eq_ignore_ascii_case("able") || s.eq_ignore_ascii_case("ability")
+}
+
+#[inline]
+fn is_iz_m(s: &str) -> bool {
+    is_iz_base(s) || s.eq_ignore_ascii_case("m") || s.eq_ignore_ascii_case("ms")
+}
+
+#[inline]
+fn is_iz_full(s: &str) -> bool {
+    is_iz_able(s) || s.eq_ignore_ascii_case("m") || s.eq_ignore_ascii_case("ms") || s.eq_ignore_ascii_case("abilities")
+}
+
+/// Direct Rust implementation of all 38 Plover English orthography [`RULES`]
+/// in exact rule order, with zero regex invocations.
+fn match_english_rules(word: &str, suffix: &str, mut emit: impl FnMut(String)) {
+    let Some(&s0_raw) = suffix.as_bytes().first() else { return };
+    let s0 = s0_raw.to_ascii_lowercase();
+
+    // 1. `^(.*[aeiou]c) \^ ly$` -> `\1ally`
+    // 2. `^(.+[aeioubmnp])le \^ ly$` -> `\1ly`
+    if suffix.eq_ignore_ascii_case("ly") {
+        if let Some(before_c) = strip_suffix_ci(word, "c")
+            && let Some((_, v)) = prev_ascii_byte(before_c)
+            && is_vowel_b(v)
+        {
+            emit(cat2(word, "ally"));
+        }
+        if let Some(s1) = strip_suffix_ci(word, "le")
+            && let Some((before, ch)) = prev_ascii_byte(s1)
+            && !before.is_empty()
+            && matches!(ch, b'a' | b'e' | b'i' | b'o' | b'u' | b'b' | b'm' | b'n' | b'p')
+        {
+            emit(cat2(s1, "ly"));
+        }
+    }
+
+    // 3. `^(.*t)e \^ (ry|ary)$` -> `\1ory`
+    if suffix.eq_ignore_ascii_case("ry") || suffix.eq_ignore_ascii_case("ary") {
+        if let Some(before_e) = strip_suffix_ci(word, "e")
+            && prev_ascii_byte(before_e).is_some_and(|(_, b)| b == b't')
+        {
+            emit(cat2(before_e, "ory"));
+        }
+    }
+
+    // 4. `^(.+)m \^ tor(y|ily)$` -> `\1mator\2`
+    if let Some(g2) = strip_prefix_ci(suffix, "tor")
+        && (g2.eq_ignore_ascii_case("y") || g2.eq_ignore_ascii_case("ily"))
+        && let Some(s1) = strip_suffix_ci(word, "m")
+        && !s1.is_empty()
+    {
+        emit(cat3(s1, "mator", g2));
+    }
+
+    // 5. `^(.+)se \^ ar(y|ies)$` -> `\1sor\2`
+    if let Some(g2) = strip_prefix_ci(suffix, "ar")
+        && (g2.eq_ignore_ascii_case("y") || g2.eq_ignore_ascii_case("ies"))
+        && let Some(s1) = strip_suffix_ci(word, "se")
+        && !s1.is_empty()
+    {
+        emit(cat3(s1, "sor", g2));
+    }
+
+    // 6. `^(.*[naeiou])te? \^ cy$` -> `\1cy`
+    if suffix.eq_ignore_ascii_case("cy") {
+        if let Some(s1) = strip_suffix_ci(word, "te").or_else(|| strip_suffix_ci(word, "t"))
+            && prev_ascii_byte(s1).is_some_and(|(_, b)| b == b'n' || is_vowel_b(b))
+        {
+            emit(cat2(s1, "cy"));
+        }
+    }
+
+    // 7-9. `... \^ s$`
+    if suffix.eq_ignore_ascii_case("s") {
+        // 7. `^(.*(?:s|sh|x|z|zh)) \^ s$` -> `\1es`
+        let hit7 = strip_suffix_ci(word, "sh").is_some()
+            || strip_suffix_ci(word, "zh").is_some()
+            || prev_ascii_byte(word).is_some_and(|(_, b)| matches!(b, b's' | b'x' | b'z'));
+        if hit7 {
+            emit(cat2(word, "es"));
+        }
+        // 8. `^(.*(?:oa|ea|i|ee|oo|au|ou|l|n|(?<![gin]a)r|t)ch) \^ s$` -> `\1es`
+        if let Some(stem) = strip_suffix_ci(word, "ch") {
+            let hit8 = strip_suffix_ci(stem, "oa").is_some()
+                || strip_suffix_ci(stem, "ea").is_some()
+                || strip_suffix_ci(stem, "ee").is_some()
+                || strip_suffix_ci(stem, "oo").is_some()
+                || strip_suffix_ci(stem, "au").is_some()
+                || strip_suffix_ci(stem, "ou").is_some()
+                || match prev_ascii_byte(stem) {
+                    Some((_, b'i' | b'l' | b'n' | b't')) => true,
+                    Some((before_r, b'r')) => {
+                        !(strip_suffix_ci(before_r, "ga").is_some()
+                            || strip_suffix_ci(before_r, "ia").is_some()
+                            || strip_suffix_ci(before_r, "na").is_some())
+                    }
+                    _ => false,
+                };
+            if hit8 {
+                emit(cat2(word, "es"));
+            }
+        }
+        // 9. `^(.+[bcdfghjklmnpqrstvwxz])y \^ s$` -> `\1ies`
+        if let Some(s1) = strip_suffix_ci(word, "y")
+            && let Some((before, b)) = prev_ascii_byte(s1)
+            && !before.is_empty()
+            && is_cons_no_y(b)
+        {
+            emit(cat2(s1, "ies"));
+        }
+    }
+
+    // 10. `^(.+)ie \^ ing$` -> `\1ying`
+    if suffix.eq_ignore_ascii_case("ing")
+        && let Some(s1) = strip_suffix_ci(word, "ie")
+        && !s1.is_empty()
+    {
+        emit(cat2(s1, "ying"));
+    }
+
+    // 11. `^(.+[cdfghlmnpr])y \^ ist$` -> `\1ist`
+    if suffix.eq_ignore_ascii_case("ist")
+        && let Some(s1) = strip_suffix_ci(word, "y")
+        && let Some((before, b)) = prev_ascii_byte(s1)
+        && !before.is_empty()
+        && matches!(b, b'c' | b'd' | b'f' | b'g' | b'h' | b'l' | b'm' | b'n' | b'p' | b'r')
+    {
+        emit(cat2(s1, "ist"));
+    }
+
+    // 12. `^(.+[bcdfghjklmnpqrstvwxz])y \^ ([a-hj-xz].*)$` -> `\1i\2`
+    if matches!(s0, b'a'..=b'h' | b'j'..=b'x' | b'z')
+        && let Some(s1) = strip_suffix_ci(word, "y")
+        && let Some((before, b)) = prev_ascii_byte(s1)
+        && !before.is_empty()
+        && is_cons_no_y(b)
+    {
+        emit(cat3(s1, "i", suffix));
+    }
+
+    // 13. `^(.+)te \^ en$` -> `\1tten`
+    if suffix.eq_ignore_ascii_case("en")
+        && let Some(s1) = strip_suffix_ci(word, "te")
+        && !s1.is_empty()
+    {
+        emit(cat2(s1, "tten"));
+    }
+
+    // 14. `^(.+[ae]) \^ e(n|ns)$` -> `\1\2`
+    if let Some(g2) = strip_prefix_ci(suffix, "e")
+        && (g2.eq_ignore_ascii_case("n") || g2.eq_ignore_ascii_case("ns"))
+        && let Some((before, b)) = prev_ascii_byte(word)
+        && !before.is_empty()
+        && matches!(b, b'a' | b'e')
+    {
+        emit(cat2(word, g2));
+    }
+
+    // 15-33: all require suffix starting with 'i' or 't' or 'o'
+    if s0 == b'i' {
+        // 15. `^(.+)y \^ (ial|ially)$` -> `\1\2`
+        if (suffix.eq_ignore_ascii_case("ial") || suffix.eq_ignore_ascii_case("ially"))
+            && let Some(s1) = strip_suffix_ci(word, "y")
+            && !s1.is_empty()
+        {
+            emit(cat2(s1, suffix));
+        }
+
+        // 16. `^(.+i) \^ if(y|ying|ied|ies|ication|ications)$` -> `\1f\2`
+        // 17. `^(.*[^aeiou])y \^ if(y|ying|ied|ies|ication|ications)$` -> `\1if\2`
+        if let Some(g2) = strip_prefix_ci(suffix, "if")
+            && is_ify_tail(g2)
+        {
+            if let Some((before, b)) = prev_ascii_byte(word)
+                && !before.is_empty()
+                && b == b'i'
+            {
+                emit(cat3(word, "f", g2));
+            }
+            if let Some(s1) = strip_suffix_ci(word, "y")
+                && let Some(last_ch) = s1.chars().next_back()
+                && !matches!(last_ch.to_ascii_lowercase(), 'a' | 'e' | 'i' | 'o' | 'u')
+            {
+                emit(cat3(s1, "if", g2));
+            }
+        }
+
+        // 18. `^(.+)ic \^ (ical|ically)$` -> `\1\2`
+        if (suffix.eq_ignore_ascii_case("ical") || suffix.eq_ignore_ascii_case("ically"))
+            && let Some(s1) = strip_suffix_ci(word, "ic")
+            && !s1.is_empty()
+        {
+            emit(cat2(s1, suffix));
+        }
+
+        // 19. `^(.+)ology \^ ic(al|ally)$` -> `\1ologic\2`
+        if let Some(g2) = strip_prefix_ci(suffix, "ic")
+            && (g2.eq_ignore_ascii_case("al") || g2.eq_ignore_ascii_case("ally"))
+            && let Some(s1) = strip_suffix_ci(word, "ology")
+            && !s1.is_empty()
+        {
+            emit(cat3(s1, "ologic", g2));
+        }
+
+        // 20. `^(.*)ry \^ ica(l|lly|lity)$` -> `\1rica\2`
+        if let Some(g2) = strip_prefix_ci(suffix, "ica")
+            && (g2.eq_ignore_ascii_case("l") || g2.eq_ignore_ascii_case("lly") || g2.eq_ignore_ascii_case("lity"))
+            && let Some(s1) = strip_suffix_ci(word, "ry")
+        {
+            emit(cat3(s1, "rica", g2));
+        }
+
+        // 21. `^(.*[l]) \^ is(t|ts)$` -> `\1is\2`
+        if let Some(g2) = strip_prefix_ci(suffix, "is")
+            && (g2.eq_ignore_ascii_case("t") || g2.eq_ignore_ascii_case("ts"))
+            && prev_ascii_byte(word).is_some_and(|(_, b)| b == b'l')
+        {
+            emit(cat3(word, "is", g2));
+        }
+
+        // 22. `^(.*)ry \^ ity$` -> `\1rity`
+        // 23. `^(.*)l \^ ity$` -> `\1lity`
+        if suffix.eq_ignore_ascii_case("ity") {
+            if let Some(s1) = strip_suffix_ci(word, "ry") {
+                emit(cat2(s1, "rity"));
+            }
+            if let Some(s1) = strip_suffix_ci(word, "l") {
+                emit(cat2(s1, "lity"));
+            }
+        }
+    }
+
+    // 24. `^(.+)rm \^ tiv(e|ity|ities)$` -> `\1rmativ\2`
+    // 25. `^(.+)e \^ tiv(e|ity|ities)$` -> `\1ativ\2`
+    if let Some(g2) = strip_prefix_ci(suffix, "tiv")
+        && (g2.eq_ignore_ascii_case("e") || g2.eq_ignore_ascii_case("ity") || g2.eq_ignore_ascii_case("ities"))
+    {
+        if let Some(s1) = strip_suffix_ci(word, "rm")
+            && !s1.is_empty()
+        {
+            emit(cat3(s1, "rmativ", g2));
+        }
+        if let Some(s1) = strip_suffix_ci(word, "e")
+            && !s1.is_empty()
+        {
+            emit(cat3(s1, "ativ", g2));
+        }
+    }
+
+    if s0 == b'i' {
+        // 26. `^(.+)y \^ iz(...)` -> `\1iz\2`
+        // 27. `^(.+)y \^ is(...)` -> `\1is\2`
+        // 28. `^(.+)al \^ iz(...)` -> `\1aliz\2`
+        // 29. `^(.+)al \^ is(...)` -> `\1alis\2`
+        // 30. `^(.+)ar \^ iz(...)` -> `\1ariz\2`
+        // 31. `^(.+)ar \^ is(...)` -> `\1aris\2`
+        // 32. `^(.*[lmnty]) \^ iz(...)` -> `\1iz\2`
+        // 33. `^(.*[lmnty]) \^ is(...)` -> `\1is\2`
+        let iz = strip_prefix_ci(suffix, "iz");
+        let is = strip_prefix_ci(suffix, "is");
+        if let Some(g2) = iz {
+            if is_iz_able(g2) && let Some(s1) = strip_suffix_ci(word, "y") && !s1.is_empty() {
+                emit(cat3(s1, "iz", g2));
+            }
+            if is_iz_full(g2) && let Some(s1) = strip_suffix_ci(word, "al") && !s1.is_empty() {
+                emit(cat3(s1, "aliz", g2));
+            }
+            if is_iz_m(g2) && let Some(s1) = strip_suffix_ci(word, "ar") && !s1.is_empty() {
+                emit(cat3(s1, "ariz", g2));
+            }
+            if is_iz_full(g2) && prev_ascii_byte(word).is_some_and(|(_, b)| matches!(b, b'l' | b'm' | b'n' | b't' | b'y')) {
+                emit(cat3(word, "iz", g2));
+            }
+        } else if let Some(g2) = is {
+            if is_iz_able(g2) && let Some(s1) = strip_suffix_ci(word, "y") && !s1.is_empty() {
+                emit(cat3(s1, "is", g2));
+            }
+            if is_iz_full(g2) && let Some(s1) = strip_suffix_ci(word, "al") && !s1.is_empty() {
+                emit(cat3(s1, "alis", g2));
+            }
+            if is_iz_m(g2) && let Some(s1) = strip_suffix_ci(word, "ar") && !s1.is_empty() {
+                emit(cat3(s1, "aris", g2));
+            }
+            if is_iz_full(g2) && prev_ascii_byte(word).is_some_and(|(_, b)| matches!(b, b'l' | b'm' | b'n' | b't' | b'y')) {
+                emit(cat3(word, "is", g2));
+            }
+        }
+    }
+
+    // 34. `^(.+)al \^ olog(y|ist|ists|ical|ically)$` -> `\1olog\2`
+    if let Some(g2) = strip_prefix_ci(suffix, "olog")
+        && (g2.eq_ignore_ascii_case("y")
+            || g2.eq_ignore_ascii_case("ist")
+            || g2.eq_ignore_ascii_case("ists")
+            || g2.eq_ignore_ascii_case("ical")
+            || g2.eq_ignore_ascii_case("ically"))
+        && let Some(s1) = strip_suffix_ci(word, "al")
+        && !s1.is_empty()
+    {
+        emit(cat3(s1, "olog", g2));
+    }
+
+    // 35. `^(.+)(ar|er|or) \^ ish$` -> `\1\2ish`
+    if suffix.eq_ignore_ascii_case("ish")
+        && let Some(s1) = strip_suffix_ci(word, "ar").or_else(|| strip_suffix_ci(word, "er")).or_else(|| strip_suffix_ci(word, "or"))
+        && !s1.is_empty()
+    {
+        emit(cat2(word, "ish"));
+    }
+
+    // 36. `^(.+e)e \^ (e.+)$` -> `\1\2`
+    if s0 == b'e' && suffix.len() >= 2
+        && let Some(s1) = strip_suffix_ci(word, "e")
+        && let Some((before, b)) = prev_ascii_byte(s1)
+        && !before.is_empty()
+        && b == b'e'
+    {
+        emit(cat2(s1, suffix));
+    }
+
+    // 37. `^(.+[bcdfghjklmnpqrstuvwxz])e \^ ([aeiouy].*)$` -> `\1\2`
+    // 38. `^(.*(?:[bcdfghjklmnprstvwxyz]|qu)[aeiou])([bcdfgklmnprtvz]) \^ ([aeiouy].*)$` -> `\1\2\2\3`
+    if matches!(s0, b'a' | b'e' | b'i' | b'o' | b'u' | b'y') {
+        if let Some(s1) = strip_suffix_ci(word, "e")
+            && let Some((before, b)) = prev_ascii_byte(s1)
+            && !before.is_empty()
+            && is_cons_with_u(b)
+        {
+            emit(cat2(s1, suffix));
+        }
+        if let Some((before_c2, c2)) = prev_ascii_byte(word)
+            && matches!(c2, b'b' | b'c' | b'd' | b'f' | b'g' | b'k' | b'l' | b'm' | b'n' | b'p' | b'r' | b't' | b'v' | b'z')
+            && let Some((before_v, v)) = prev_ascii_byte(before_c2)
+            && is_vowel_b(v)
+        {
+            let ok = strip_suffix_ci(before_v, "qu").is_some()
+                || prev_ascii_byte(before_v).is_some_and(|(_, b)| {
+                    matches!(b, b'b'..=b'z') && !matches!(b, b'e' | b'i' | b'o' | b'q' | b'u')
+                });
+            if ok {
+                let c2_str = &word[word.len() - 1..];
+                emit(cat3(word, c2_str, suffix));
+            }
         }
     }
 }

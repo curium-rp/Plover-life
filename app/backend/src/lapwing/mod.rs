@@ -38,12 +38,6 @@ use crate::dictionary::{Dictionary, Outline, Span};
 use crate::json::Value;
 use crate::stroke::Stroke;
 
-/// The letters of the given keys that are in the stroke, in order:
-/// `letters(KAT, ["S-", "T-", "K-"])` is `"K"`.
-pub(crate) fn letters(stroke: Stroke, keys: &[&str]) -> String {
-    keys.iter().filter(|k| stroke.contains(k)).map(|k| k.trim_matches('-')).collect()
-}
-
 // ---------- reading the tables ----------
 
 /// Checks that `text` is some of `keys`, in steno order (`FRB` of
@@ -412,10 +406,12 @@ impl RuleDictionary {
         if outline.is_empty() || outline.len() > self.longest_key {
             return None;
         }
-        match self.edits.get(outline) {
-            Some(edit) => edit.clone(),
-            None => self.tables().lookup(outline),
+        if !self.edits.is_empty()
+            && let Some(edit) = self.edits.get(outline)
+        {
+            return edit.clone();
         }
+        self.tables().lookup(outline)
     }
 
     /// As [`get`](Self::get), from the list of what the rules write once
@@ -444,6 +440,10 @@ impl Dictionary for RuleDictionary {
     }
     fn lookup(&mut self, outline: &[Stroke]) -> Option<String> {
         self.get(outline)
+    }
+    #[inline]
+    fn has_prefix(&self) -> bool {
+        !self.edits.is_empty()
     }
     fn peek(&self, outline: &[Stroke]) -> Option<Cow<'_, str>> {
         self.peek_listed(outline)
